@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS hourly_group (
     hour INTEGER NOT NULL,
     grp TEXT NOT NULL,
     energy REAL DEFAULT 0,
+    modes TEXT DEFAULT '{}',
     PRIMARY KEY (hour, grp)
 );
 
@@ -231,7 +232,9 @@ class HistoryStore:
                     if d > 0:
                         delta += d
                         cell = int(ts1 // grid)
-                        cells[cell] = cells.get(cell, 0.0) + d
+                        ent = cells.setdefault(cell, [0.0, mode1])
+                        ent[0] += d
+                        ent[1] = mode1  # mode of the latest rising interval
             if samples:
                 self._db.execute(
                     "INSERT OR REPLACE INTO hourly (unit, hour, on_seconds, mode_seconds,"
@@ -242,21 +245,30 @@ class HistoryStore:
                 cell_delta[unit] = cells
 
         # group energy per cell: MAX of member deltas (dedup multi-split),
-        # then summed over the hour's cells
+        # then summed over the hour's cells. The winning member's mode is
+        # recorded per cell so kWh can be split by mode downstream.
         by_cell: dict[int, dict[str, float]] = {}
+        by_cell_mode: dict[tuple[int, str], str | None] = {}
         for unit, cells in cell_delta.items():
             grp = (group_of.get(unit) or "").strip() or unit
-            for cell, d in cells.items():
+            for cell, (d, mode) in cells.items():
                 if d > by_cell.setdefault(cell, {}).get(grp, 0.0):
                     by_cell[cell][grp] = d
+                    by_cell_mode[(cell, grp)] = mode
         per_grp: dict[str, float] = {}
+        per_grp_modes: dict[str, dict[str, float]] = {}
         for grps in by_cell.values():
             for grp, d in grps.items():
                 per_grp[grp] = per_grp.get(grp, 0.0) + d
+        for (cell, grp), mode in by_cell_mode.items():
+            m = mode or "unknown"
+            slot = per_grp_modes.setdefault(grp, {})
+            slot[m] = slot.get(m, 0.0) + by_cell[cell][grp]
         for grp, energy in per_grp.items():
             self._db.execute(
-                "INSERT OR REPLACE INTO hourly_group (hour, grp, energy) VALUES (?,?,?)",
-                (h, grp, energy),
+                "INSERT OR REPLACE INTO hourly_group (hour, grp, energy, modes)"
+                " VALUES (?,?,?,?)",
+                (h, grp, energy, json.dumps(per_grp_modes.get(grp, {}))),
             )
 
     def prune(self) -> None:
@@ -323,11 +335,16 @@ class HistoryStore:
         if not names:
             act: dict[tuple[str, int], dict] = {}
             energy: dict[tuple[str, int], float] = {}
+            emodes: dict[tuple[str, int], dict[str, float]] = {}
             runs: dict[str, int] = {}
         elif bs < 3600:
-            act, energy, runs = self._stats_raw(names, groups, t0, nb, bs, group_of, grid)
+            act, energy, runs, emodes = self._stats_raw(
+                names, groups, t0, nb, bs, group_of, grid
+            )
         else:
-            act, energy, runs = self._stats_hourly(names, groups, t0, nb, bs, int(t0 // 3600))
+            act, energy, runs, emodes = self._stats_hourly(
+                names, groups, t0, nb, bs, int(t0 // 3600)
+            )
 
         totals_on = {n: 0.0 for n in names}
         totals_modes = {n: {} for n in names}
@@ -355,7 +372,12 @@ class HistoryStore:
                 for b in range(nb)
             ],
             "energy": [
-                {"t": t0 + b * bs, "group": g, "kwh": round(energy[(g, b)], 4)}
+                {
+                    "t": t0 + b * bs,
+                    "group": g,
+                    "kwh": round(energy[(g, b)], 4),
+                    "modes": {m: round(v, 4) for m, v in emodes.get((g, b), {}).items()},
+                }
                 for g in groups
                 for b in range(nb)
             ],
@@ -400,6 +422,7 @@ class HistoryStore:
         for r in rows:
             per_unit.setdefault(r[0], []).append(r)
         cell_by_grp: dict[int, dict[str, float]] = {}
+        cell_mode_by_grp: dict[tuple[int, str], str | None] = {}
         for unit, srows in per_unit.items():
             grp = (group_of.get(unit) or "").strip() or unit
             for i in range(len(srows) - 1):
@@ -426,12 +449,20 @@ class HistoryStore:
                         cur = cell_by_grp.setdefault(ci, {})
                         if d > cur.get(grp, 0.0):
                             cur[grp] = d
+                            cell_mode_by_grp[(ci, grp)] = mode1
+        emodes: dict[tuple[str, int], dict[str, float]] = {}
         for ci, grps in cell_by_grp.items():
             b = int((ci * grid - t0) // bs)
             if 0 <= b < nb:
                 for grp, d in grps.items():
                     energy[(grp, b)] += d
-        return act, energy, runs
+        for (ci, grp), mode in cell_mode_by_grp.items():
+            b = int((ci * grid - t0) // bs)
+            if 0 <= b < nb and (grp, b) in energy:
+                slot = emodes.setdefault((grp, b), {})
+                m = mode or "unknown"
+                slot[m] = slot.get(m, 0.0) + cell_by_grp[ci][grp]
+        return act, energy, runs, emodes
 
     def _stats_hourly(
         self,
@@ -468,13 +499,20 @@ class HistoryStore:
                     cell["modes"][m] = cell["modes"].get(m, 0.0) + s
             except ValueError:
                 pass
-        for hour, grp, e in self._db.execute(
-            "SELECT hour, grp, energy FROM hourly_group WHERE hour >= ?", (hour_from,)
+        emodes: dict[tuple[str, int], dict[str, float]] = {}
+        for hour, grp, e, modes_json in self._db.execute(
+            "SELECT hour, grp, energy, modes FROM hourly_group WHERE hour >= ?", (hour_from,)
         ):
             b = int((hour * 3600 - t0) // bs)
             if 0 <= b < nb and (grp, b) in energy:
                 energy[(grp, b)] += e or 0.0
-        return act, energy, {n: 0 for n in names}
+                try:
+                    for m, v in json.loads(modes_json or "{}").items():
+                        slot = emodes.setdefault((grp, b), {})
+                        slot[m] = slot.get(m, 0.0) + v
+                except ValueError:
+                    pass
+        return act, energy, {n: 0 for n in names}, emodes
 
 
 def _bucket_seconds(hours: float) -> int:

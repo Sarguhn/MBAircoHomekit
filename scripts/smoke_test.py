@@ -374,6 +374,8 @@ async def main() -> None:
                   data.get("groups", {}).get("Outside 1") == ["TestA", "TestB"], str(data.get("groups")))
             kwh_api = sum(e["kwh"] for e in data.get("energy", []))
             check("API energy ~3.5 kWh (raw path)", abs(kwh_api - 3.5) < 0.01, str(kwh_api))
+            mode_kwh = sum(v for e in data.get("energy", []) for v in (e.get("modes") or {}).values())
+            check("API energy carries mode split", abs(mode_kwh - 3.5) < 0.01, str(mode_kwh))
         async with session.get(f"{base}/api/stats?range=7d&units=TestA") as r:
             data = await r.json()
             check("stats single unit -> its group only",
@@ -386,6 +388,8 @@ async def main() -> None:
             data = await r.json()
             kwh_api7 = sum(e["kwh"] for e in data.get("energy", []))
             check("API energy ~3.5 kWh (hourly path)", abs(kwh_api7 - 3.5) < 0.01, str(kwh_api7))
+            mode_kwh7 = sum(v for e in data.get("energy", []) for v in (e.get("modes") or {}).values())
+            check("API energy modes (hourly path)", abs(mode_kwh7 - 3.5) < 0.01, str(mode_kwh7))
         async with session.get(f"{base}/vendor/chart.umd.min.js") as r:
             body = await r.text()
             check("vendor chart.js served",
