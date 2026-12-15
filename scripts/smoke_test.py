@@ -1,0 +1,321 @@
+"""End-to-end smoke test of the whole stack without real aircon units.
+
+Spins up manager + HomeKit bridge + web API against dummy hosts (nothing is
+listening, so all module calls fail gracefully), then exercises:
+  - config/identity loading
+  - HomeKit bridge build, pin, setup payload (QR)
+  - web endpoints: /api/state, /api/homekit, /api/homekit/qr.svg, commands
+  - device management: add (probed), rename, offset, remove, duplicates
+  - scan: known-MAC resolves, browse fallback, unreachable reporting
+  - WebSocket state stream
+  - command queue -> apply -> error capture pipeline
+
+Usage:  python scripts/smoke_test.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import aiohttp  # noqa: E402
+import uvicorn  # noqa: E402
+from pywfrac import WfRacConnectionError  # noqa: E402
+
+from airco import discovery as discovery_mod  # noqa: E402
+from airco.config import Config, UnitConfig  # noqa: E402
+from airco.discovery import KnownModules  # noqa: E402
+from airco.homekit import HomeKitBridge  # noqa: E402
+from airco.manager import AircoManager  # noqa: E402
+from airco.web import create_app  # noqa: E402
+
+WEB_PORT = 8899
+HK_PORT = 51999
+FAILURES: list[str] = []
+SMOKE_CONFIG = Path(__file__).parent / "smoke_config.yaml"
+SMOKE_KNOWN = Path(__file__).parent / "smoke_known.json"
+
+# scan fixtures
+KNOWN_MAC = "aabbccddeeff"     # in the registry, answers targeted queries
+OFFLINE_MAC = "112233445566"   # in the registry, but never answers
+BROWSE_MAC = "998877665544"    # only ever found by browsing
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    status = "PASS" if condition else "FAIL"
+    print(f"  [{status}] {name}" + (f" — {detail}" if detail and not condition else ""))
+    if not condition:
+        FAILURES.append(name)
+
+
+def fake_mac(host: str) -> str:
+    if host == "DUPMACHOST":
+        host = "127.0.0.98"  # pretend this module is the one at 127.0.0.98
+    return "FA" + format(zlib.crc32(host.encode()) & 0xFFFFFFFF, "08x")
+
+
+async def fake_probe(session, host: str, port: int) -> dict:
+    if host.startswith("FAIL"):
+        raise WfRacConnectionError("simulated probe failure")
+    return {
+        "host": host,
+        "port": port,
+        "mac": fake_mac(host),
+        "aircon_id": "000000000000",
+        "method": "https",
+        "firmware": None,
+        "aircon": None,
+    }
+
+
+async def main() -> None:
+    config = Config(
+        home_name="SmokeTest",
+        pin="12345678",
+        poll_interval=2,
+        time_zone="UTC",
+        web_port=WEB_PORT,
+        homekit_port=HK_PORT,
+        path=SMOKE_CONFIG,
+        units=[
+            UnitConfig(name="TestA", host="127.0.0.1"),
+            UnitConfig(name="TestB", host="127.0.0.1"),
+        ],
+    )
+    SMOKE_CONFIG.unlink(missing_ok=True)
+    SMOKE_KNOWN.unlink(missing_ok=True)
+    known = KnownModules(path=SMOKE_KNOWN)
+    known.add(KNOWN_MAC)
+    known.add(OFFLINE_MAC)
+    manager = AircoManager(config)
+    homekit = HomeKitBridge(
+        config,
+        manager,
+        persist_file=str(Path(__file__).parent / "smoke_homekit.state"),
+        advertise=False,  # keep the test off the LAN mDNS
+    )
+    app = create_app(manager, homekit, prober=fake_probe, known=known)
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=WEB_PORT, log_level="warning", lifespan="off")
+    )
+
+    loop = asyncio.get_running_loop()
+    await manager.start(loop)
+    homekit.build(loop)
+    await homekit.start()
+
+    print("\nHomeKit bridge:")
+    check("pincode bytes", homekit.pin == "123-45-678", homekit.pin)
+    check("setup payload (xhm://)", homekit.setup_payload.startswith("X-HM://"), homekit.setup_payload[:40])
+    check("not paired initially", homekit.paired is False)
+    check("accessories built", len(homekit._accessories) == 2)
+
+    print("\nHomeKit state mapping (fake snapshots):")
+    acc = homekit._accessories["TestA"]
+
+    def snap(**over) -> dict:
+        base = {
+            "name": "TestA", "online": True, "registered": True, "error": None,
+            "updated_at": None, "firmware": None,
+            "aircon": {
+                "operation": True, "mode": "cool", "mode_raw": 1,
+                "fan": "medium", "fan_raw": 3, "target_temp": 22.5,
+                "indoor_temp": 24.1, "outdoor_temp": 31.0, "indoor_humidity": None,
+                "error_code": None, "error_text": None, "compressor_running": True,
+                "swing_vertical": "auto", "swing_horizontal": "auto",
+                "swing_horizontal_supported": True, "setpoint_range": [18, 30],
+                "cool_hot_judge": False,
+            },
+        }
+        base["aircon"].update(over)
+        return base
+
+    acc.update(snap())
+    check("cool: target HC = COOL(2)", acc.char_target_hc.value == 2)
+    check("cool: current HC = COOL(2)", acc.char_current_hc.value == 2)
+    check("cool: target temp 22.5", acc.char_target_temp.value == 22.5)
+    check("cool: fan speed 75", acc.char_rotation_speed.value == 75)
+    check("cool: fan state BLOWING(2)", acc.char_fan_state.value == 2)
+    check("cool: fan target MANUAL(0)", acc.char_fan_target.value == 0)
+    check("cool: dehumidifier inactive", acc.char_dehum_state.value == 0)
+
+    acc.update(snap(operation=False, fan_raw=0, fan="auto"))
+    check("off: HC states OFF(0)", acc.char_target_hc.value == 0 and acc.char_current_hc.value == 0)
+    check("off: fan speed 0", acc.char_rotation_speed.value == 0)
+    check("off: fan state INACTIVE(0)", acc.char_fan_state.value == 0)
+
+    acc.update(snap(mode="fan", mode_raw=3, fan_raw=0, fan="auto"))
+    check("fan mode: HC stay OFF(0)", acc.char_target_hc.value == 0 and acc.char_current_hc.value == 0)
+    check("fan mode: fan active", acc.char_fan_active.value == 1)
+
+    acc.update(snap(mode="dry", mode_raw=4, fan_raw=0, fan="auto", target_temp=26.0, indoor_temp=24.1))
+    check("dry: dehumidifier active+dehumidifying", acc.char_dehum_active.value == 1 and acc.char_dehum_state.value == 3)
+    check("dry: HC target AUTO(3)", acc.char_target_hc.value == 3)
+    check("dry: fan uncontrollable (inactive)", acc.char_fan_active.value == 0)
+
+    acc.update(snap(mode="auto", mode_raw=0, fan_raw=0, fan="auto", cool_hot_judge=True))
+    check("auto+heating judge: current HC = HEAT(1)", acc.char_current_hc.value == 1)
+    check("auto: target HC = AUTO(3)", acc.char_target_hc.value == 3)
+
+    serve_task = asyncio.create_task(server.serve())
+    await asyncio.sleep(1.0)  # let uvicorn bind
+
+    base = f"http://127.0.0.1:{WEB_PORT}"
+    async with aiohttp.ClientSession() as session:
+        print("\nWeb API:")
+        async with session.get(f"{base}/api/state") as r:
+            state = await r.json()
+            check("GET /api/state -> 2 units", len(state.get("units", [])) == 2)
+            check("unit names", [u["name"] for u in state["units"]] == ["TestA", "TestB"])
+
+        async with session.get(f"{base}/api/homekit") as r:
+            hk = await r.json()
+            check("GET /api/homekit pin", hk.get("pin") == "123-45-678")
+            check("GET /api/homekit paired=False", hk.get("paired") is False)
+
+        async with session.get(f"{base}/api/homekit/qr.svg") as r:
+            body = await r.text()
+            check("QR svg served", r.status == 200 and "<svg" in body.lower(), r.headers.get("Content-Type", ""))
+
+        async with session.get(f"{base}/") as r:
+            html = await r.text()
+            check("dashboard served", r.status == 200 and ("Airco" in html or "SmokeTest" in html))
+
+        print("\nCommand pipeline (dummy hosts -> graceful failure):")
+        async with session.post(f"{base}/api/units/TestA/command", json={"power": True}) as r:
+            check("POST command -> 200 queued", r.status == 200, str(r.status))
+        async with session.post(f"{base}/api/units/Nope/command", json={"power": True}) as r:
+            check("POST unknown unit -> 404", r.status == 404)
+        async with session.post(f"{base}/api/units/TestA/command", json={"mode": "banana"}) as r:
+            check("POST invalid mode -> 400", r.status == 400)
+        async with session.post(f"{base}/api/units/TestA/command", json={}) as r:
+            check("POST empty -> 400", r.status == 400)
+
+        # A command against a dead host takes a while: pywfrac probes http then
+        # https and rations retries at 1/s, so poll instead of fixed-sleeping.
+        unit_a = None
+        deadline = asyncio.get_running_loop().time() + 25
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(1.0)
+            async with session.get(f"{base}/api/state") as r:
+                state = await r.json()
+            unit_a = next(u for u in state["units"] if u["name"] == "TestA")
+            if unit_a.get("error") and "command failed" in unit_a["error"]:
+                break
+        check(
+            "command reached module layer (error captured)",
+            unit_a is not None and unit_a.get("error") is not None and "command failed" in unit_a["error"],
+            str(unit_a and unit_a.get("error")),
+        )
+
+        print("\nWebSocket:")
+        try:
+            async with session.ws_connect(f"ws://127.0.0.1:{WEB_PORT}/ws") as ws:
+                msg = await ws.receive_json()
+                check("ws first message is state", "units" in msg and len(msg["units"]) == 2)
+        except Exception as exc:  # pragma: no cover
+            check("ws connect", False, str(exc))
+
+        print("\nDevice management (fake prober):")
+        async with session.post(f"{base}/api/units", json={"name": "AddedUnit", "host": "127.0.0.98"}) as r:
+            data = await r.json()
+            check("POST /api/units -> added", r.status == 200 and data.get("status") == "added", str(data))
+        check("manager has AddedUnit", "AddedUnit" in manager.units)
+        check("homekit has AddedUnit", "AddedUnit" in homekit._accessories)
+        check("config file updated", SMOKE_CONFIG.exists() and "AddedUnit" in SMOKE_CONFIG.read_text(encoding="utf-8"))
+
+        async with session.post(f"{base}/api/units", json={"name": "AddedUnit", "host": "127.0.0.97"}) as r:
+            check("duplicate name -> 409", r.status == 409)
+        async with session.post(f"{base}/api/units", json={"name": "Other", "host": "127.0.0.1"}) as r:
+            check("duplicate host -> 409", r.status == 409)
+        async with session.post(f"{base}/api/units", json={"name": "Broken", "host": "FAILHOST"}) as r:
+            check("probe failure -> 502", r.status == 502)
+        async with session.post(f"{base}/api/units", json={"name": "DupMac", "host": "DUPMACHOST"}) as r:
+            check("duplicate module MAC -> 409", r.status == 409)
+
+        async with session.patch(f"{base}/api/units/AddedUnit", json={"name": "RenamedUnit", "indoor_temp_offset": -1.5}) as r:
+            check("PATCH rename+offset -> 200", r.status == 200)
+        check("manager re-keyed", "RenamedUnit" in manager.units and "AddedUnit" not in manager.units)
+        check("homekit re-keyed", "RenamedUnit" in homekit._accessories and "AddedUnit" not in homekit._accessories)
+        acc2 = homekit._accessories.get("RenamedUnit")
+        hk_name = None
+        if acc2 is not None:
+            hk_name = acc2.get_service("AccessoryInformation").get_characteristic("Name").value
+        check("homekit Name characteristic updated", hk_name == "RenamedUnit", str(hk_name))
+        check("offset applied", manager.units["RenamedUnit"].indoor_temp_offset == -1.5)
+        cfg_text = SMOKE_CONFIG.read_text(encoding="utf-8")
+        check("config has new name + offset", "RenamedUnit" in cfg_text and "-1.5" in cfg_text)
+
+        async with session.delete(f"{base}/api/units/RenamedUnit") as r:
+            check("DELETE -> 200", r.status == 200)
+        check("manager dropped", "RenamedUnit" not in manager.units)
+        check("homekit dropped", "RenamedUnit" not in homekit._accessories)
+        check("config dropped", "RenamedUnit" not in SMOKE_CONFIG.read_text(encoding="utf-8"))
+        async with session.delete(f"{base}/api/units/Ghost") as r:
+            check("DELETE unknown -> 404", r.status == 404)
+
+        print("\nScan (fake mDNS + fake prober):")
+        orig_resolve_many, orig_scan = discovery_mod.resolve_many, discovery_mod.scan
+
+        async def fake_resolve_many(names, timeout=5.0):
+            return {
+                n: ({"name": n, "addresses": ["10.7.7.7"], "port": 51443} if n == KNOWN_MAC else None)
+                for n in names
+            }
+
+        async def fake_scan(timeout=8.0):
+            return [{"name": BROWSE_MAC, "addresses": ["10.7.7.8"], "port": 51443}]
+
+        discovery_mod.resolve_many = fake_resolve_many
+        discovery_mod.scan = fake_scan
+        try:
+            async with session.get(f"{base}/api/scan") as r:
+                data = await r.json()
+                check("GET /api/scan -> 200", r.status == 200, str(r.status))
+            modules = data.get("modules") or []
+            check("known + browse module found", len(modules) == 2, str(len(modules)))
+            check(
+                "known module first, flagged source=known",
+                modules and modules[0].get("source") == "known" and modules[0].get("name") == KNOWN_MAC,
+            )
+            check(
+                "browse module flagged source=browse",
+                len(modules) > 1 and modules[1].get("source") == "browse",
+            )
+            check(
+                "both probed via fake prober",
+                all(m.get("probe") and not m.get("probe_error") for m in modules),
+            )
+            unreachable = data.get("unreachable") or []
+            check("offline known MAC reported", OFFLINE_MAC in unreachable, str(unreachable))
+            check("registry learned browse MAC", BROWSE_MAC in known.all())
+            check("registry learned probe MACs", fake_mac("10.7.7.7").lower() in known.all())
+        finally:
+            discovery_mod.resolve_many = orig_resolve_many
+            discovery_mod.scan = orig_scan
+
+        async with session.post(f"{base}/api/units", json={"name": "ScanAdd", "host": "127.0.0.99"}) as r:
+            check("add unit for registry check -> 200", r.status == 200)
+        check("add records MAC in registry", fake_mac("127.0.0.99").lower() in known.all())
+        async with session.delete(f"{base}/api/units/ScanAdd") as r:
+            check("cleanup ScanAdd", r.status == 200)
+
+    server.should_exit = True
+    await serve_task
+    await homekit.stop()
+    await manager.stop()
+    # clean up smoke state files
+    (Path(__file__).parent / "smoke_homekit.state").unlink(missing_ok=True)
+    SMOKE_CONFIG.unlink(missing_ok=True)
+    SMOKE_KNOWN.unlink(missing_ok=True)
+
+    print("\n" + ("ALL CHECKS PASSED" if not FAILURES else f"FAILURES: {FAILURES}"))
+    raise SystemExit(1 if FAILURES else 0)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,36 @@
+# Airco controller configuration — EXAMPLE
+#
+# Copy to `config.yaml` and edit. This file is gitignored on purpose:
+# it holds per-site secrets and never belongs in the repo.
+#
+# Generate FRESH random values per site (never reuse another home's):
+#   PIN:      python -c "import secrets;print(''.join(secrets.choice('0123456789') for _ in range(8)))"
+#   password: python -c "import secrets,string;print(''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(18)))"
+#
+# units: one entry per aircon unit (via its WF-RAC WiFi module).
+#   name: shown in the web UI and as the HomeKit accessory name
+#   host: IP address of the WF-RAC module (find it with `python scripts/discover.py`,
+#         then give the module a DHCP reservation so this stays stable)
+#   port: module API port (default 51443, almost certainly stays)
+#   indoor_temp_offset: degrees ADDED to the reported indoor temperature in the
+#         Home app (use a negative value if the sensor reads high, e.g. -2)
+#   mac: module MAC address, filled in automatically when adding via the UI
+#
+# Easiest: leave `units` empty and add modules from the web UI
+# (Manage tab → Scan for modules → probe → name → Add).
+home:
+  name: "Airco"
+  pin: "00000000"  # <- replace: random 8-digit HomeKit pairing code
+
+poll_interval: 20
+time_zone: "Europe/Amsterdam"  # <- set to your IANA time zone
+
+web:
+  host: "0.0.0.0"
+  port: 8090
+  password: ""  # <- web UI login; empty = no login. Env override: AIRCO_PASSWORD
+
+homekit:
+  port: 51827
+
+units: []

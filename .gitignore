@@ -1,0 +1,14 @@
+# Per-site secrets & state — NEVER commit
+config.yaml
+.env
+data/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Editor / OS
+.vscode/
+.DS_Store

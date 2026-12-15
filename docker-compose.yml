@@ -1,0 +1,46 @@
+# Airco controller + Cloudflare Tunnel — one compose project for Synology
+# Container Manager ("Project" → choose "compose" → upload these files).
+#
+# TWO VARIANTS FROM THIS ONE FILE:
+#   - LAN-only:  plain start (`docker compose up -d` / Container Manager)
+#                runs just the `airco` service — no Cloudflare needed.
+#   - Remote:    put `COMPOSE_PROFILES=remote` + your tunnel token in .env
+#                and the `cloudflared` service starts alongside it.
+#
+# BOTH services use host networking ON PURPOSE:
+#   - airco needs LAN multicast for HomeKit mDNS advertising, WF-RAC module
+#     discovery/announcements and the passive known-module listener.
+#   - cloudflared then reaches the app at http://127.0.0.1:8090 (its own
+#     loopback = the NAS host), and the Cloudflare dashboard's public
+#     hostname is configured with that same URL.
+#
+# Before first start:
+#   1. copy config.yaml next to this file (see DEPLOY.md)
+#   2. create .env from .env.example with your tunnel token
+#   3. make sure the ./data folder exists (it will be created on start too)
+
+services:
+  airco:
+    build: .
+    container_name: airco
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      # Optional override for the web UI login password (config.yaml web.password
+      # is used when this is empty). Leave unset unless you prefer env-based secrets.
+      - AIRCO_PASSWORD=${AIRCO_PASSWORD:-}
+    volumes:
+      # RW: the Manage tab rewrites config.yaml (add/rename/remove units)
+      - ./config.yaml:/app/config.yaml
+      # identity.json (operator ids), homekit.state (pairing), known_macs.json
+      - ./data:/app/data
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: airco-cloudflared
+    profiles: ["remote"]
+    command: tunnel run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      - airco

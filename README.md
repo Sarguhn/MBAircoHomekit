@@ -1,0 +1,121 @@
+# Airco controller
+
+Self-hosted controller for Mitsubishi Heavy Industries aircons with the WF-RAC
+WiFi module (e.g. SRK50ZS-WFT). Replaces the Smart M-Air app with:
+
+- a **local web dashboard** (no cloud, no account),
+- **Apple Home / Siri** support via a built-in HomeKit bridge,
+- a REST/WebSocket API for automations (iOS Shortcuts can call it too).
+
+It talks directly to each unit's WiFi module over the local network using
+[pywfrac](https://pypi.org/project/pywfrac/). The Smart M-Air app keeps
+working in parallel (the module allows 4 operator clients; we use one).
+
+## Quick start (local / Windows)
+
+```powershell
+# 1. one-time setup
+py -3.12 -m venv .venv        # or any Python >= 3.11
+.venv\Scripts\pip install -r requirements.txt
+Copy-Item config.example.yaml config.yaml   # then edit it (name, pin, password, time zone)
+
+# 2. run it
+.venv\Scripts\python -m airco.main
+```
+
+Open `http://localhost:8090` for the dashboard. **No devices configured yet?**
+Open the **Manage** tab → *Scan for modules* → each found module is probed
+read-only (MAC, firmware, current state) so you can identify it → give it a
+name → *Add*. Adding by IP manually works too. Everything is saved to
+`config.yaml` immediately and applied without a restart.
+
+*How scanning works:* these WiFi modules have a half-compliant mDNS stack —
+they ignore "list all services" browsing but answer targeted queries for
+their own instance name (the module MAC). The scanner therefore resolves
+every MAC in a known-module registry (`data/known_macs.json`) directly, and
+only uses browsing as a best-effort fallback for brand-new modules. The
+registry learns MACs automatically from every probe, scan and add, and a
+passive listener running in the background records MACs from the modules'
+unsolicited mDNS announcements (they re-associate WiFi roughly hourly), so
+new modules get discovered over time without any manual entry.
+
+The HomeKit pairing QR and PIN are shown on the Control tab (and in the
+console at startup). In the iOS Home app: *Add Accessory → More options… →
+enter the code or scan the QR.* Renaming a device in the Manage tab updates
+its name in the Home app live (no re-pairing).
+
+Optional CLI helpers:
+
+```powershell
+.venv\Scripts\python scripts\discover.py          # list modules on the LAN
+.venv\Scripts\python scripts\verify.py --write-test  # connectivity + harmless write test
+```
+
+## Tests
+
+```powershell
+.venv\Scripts\python scripts\smoke_test.py   # full stack, no hardware needed
+```
+
+## Deployment (Docker / Synology)
+
+One codebase, two variants — the difference is a single `.env` line
+(see `DEPLOY.md`):
+
+- **LAN-only:** plain `docker compose up -d` runs just the `airco` container.
+- **Remote:** `COMPOSE_PROFILES=remote` + `CLOUDFLARE_TUNNEL_TOKEN=...` in
+  `.env` also starts the `cloudflared` container (Cloudflare Tunnel,
+  outbound-only, Access-protected).
+
+Updates for every deployment: `git pull` + rebuild. `config.yaml` and `data/`
+are per-site volumes — never committed, never shared between homes (each site
+gets its own random PIN/password and its own operator identity).
+
+## Configuration (`config.yaml`)
+
+| key | meaning |
+|---|---|
+| `home.name` | name of the HomeKit bridge in the Home app |
+| `home.pin` | 8-digit HomeKit pairing code (random; only used for fresh pairings — existing pairings keep working) |
+| `poll_interval` | seconds between status reads per unit (module limit: 1 req/s) |
+| `time_zone` | IANA zone sent to the module (module has no RTC) |
+| `web.host` / `web.port` | dashboard listen address |
+| `web.password` | web UI login password (empty = no login). Env override: `AIRCO_PASSWORD` |
+| `homekit.port` | HomeKit accessory port (default 51827) |
+| `units[].name` | shown in the dashboard and as the Home app accessory name (Manage tab) |
+| `units[].host` | module IP (reserve it in DHCP) |
+| `units[].indoor_temp_offset` | degrees added to indoor temp in HomeKit (sensor reads ~1–3 °C high when off; use e.g. `-2`) |
+| `units[].mac` | module MAC, filled in automatically when adding via the UI (used to reject duplicates) |
+
+Units are managed from the **Manage** tab (add with probe / rename / edit /
+remove); the table above is what the UI writes back to `config.yaml`.
+
+## What lives where
+
+- **Home app**: power, heat/cool/auto/off, target temperature, fan speed,
+  dry mode (as a dehumidifier). Siri and Home automations work on these.
+- **Web dashboard only**: vane/swing direction (HomeKit has no standard
+  service for it), error codes, compressor state, module scan, scheduling
+  (phase 2).
+- **Data**: `data/identity.json` (our operator identity — keep it or the
+  module sees a new client), `data/homekit.state` (pairing; delete to
+  re-pair).
+
+## Notes / limits of the WF-RAC protocol
+
+- The module enforces **1 request/second** and a **60-second write lock**
+  after each command; pywfrac handles both (commands from web and HomeKit
+  are coalesced into one write).
+- The module **re-associates WiFi roughly hourly** by design; the controller
+  marks a unit offline after 3 failed polls and recovers automatically.
+- Swing direction, energy data and error codes are not part of the HomeKit
+  service model, so they stay in the web UI.
+
+## Roadmap
+
+- [x] Phase A: local controller (discovery, verification, web UI, HomeKit)
+- [x] Phase A.5: device-management UI (scan + probe + add/rename/remove, live HomeKit renames)
+- [x] Phase B: Docker image
+- [x] Phase C: deploy on Synology (Container Manager, host networking)
+- [x] Remote access via Cloudflare Tunnel + Access (LAN-only variant also supported)
+- [ ] Phase 2: scheduling, MQTT, energy history

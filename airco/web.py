@@ -1,0 +1,371 @@
+"""FastAPI web UI, REST API and WebSocket state stream.
+
+Includes the device-management API (add/rename/edit/remove units) used by
+the web UI. Adding a unit requires a successful read-only probe of the
+module, so typos and duplicate modules are rejected up front.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import urllib.parse
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import qrcode
+import qrcode.image.svg
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from pydantic import BaseModel
+from pywfrac import WfRacError
+
+from . import discovery
+from .auth import COOKIE_NAME, Auth
+from .config import DATA_DIR, UnitConfig, save_config
+from .homekit import HomeKitBridge
+from .manager import AircoManager
+from .unit import probe_host
+
+LOGGER = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+VALID_MODES = {"auto", "cool", "heat", "fan", "dry"}
+VALID_FANS = {"auto", "quiet", "low", "medium", "high"}
+
+PROBE_TIMEOUT = 20.0  # seconds per module probe during scan/add
+
+# Injectable for tests: async (session, host, port) -> probe dict
+Prober = Callable[..., Awaitable[dict]]
+
+
+class Command(BaseModel):
+    """One command batch; only the fields that are set are applied."""
+
+    power: bool | None = None
+    mode: str | None = None
+    target_temp: float | None = None
+    fan: str | None = None
+    swing_vertical: str | None = None
+    swing_horizontal: str | None = None
+
+
+class UnitAdd(BaseModel):
+    name: str
+    host: str
+    port: int = 51443
+    indoor_temp_offset: float = 0.0
+
+
+class UnitUpdate(BaseModel):
+    name: str | None = None
+    host: str | None = None
+    port: int | None = None
+    indoor_temp_offset: float | None = None
+
+
+def create_app(
+    manager: AircoManager,
+    homekit: HomeKitBridge,
+    prober: Prober | None = None,
+    known: discovery.KnownModules | None = None,
+) -> FastAPI:
+    probe = prober or probe_host
+    app = FastAPI(title="Airco controller", docs_url=None, redoc_url=None)
+    auth = Auth(manager.config, DATA_DIR)
+
+    # ------------------------------------------------------------- auth gate
+
+    if auth.enabled:
+
+        @app.middleware("http")
+        async def require_login(request: Request, call_next: Callable[..., Awaitable[Response]]) -> Response:
+            path = request.url.path
+            if path in ("/login", "/logout", "/favicon.ico"):
+                return await call_next(request)
+            if auth.check_cookie(request.cookies.get(COOKIE_NAME)):
+                return await call_next(request)
+            if path.startswith("/api/"):
+                return JSONResponse({"detail": "not authenticated"}, status_code=401)
+            return RedirectResponse("/login", status_code=303)
+
+    @app.get("/login")
+    def login_page() -> Response:
+        if not auth.enabled:
+            return RedirectResponse("/", status_code=303)
+        return FileResponse(STATIC_DIR / "login.html")
+
+    @app.post("/login")
+    async def login_submit(request: Request) -> Response:
+        body = (await request.body()).decode("utf-8", "replace")
+        candidate = (urllib.parse.parse_qs(body).get("password") or [""])[0]
+        if auth.check_password(candidate):
+            resp = RedirectResponse("/", status_code=303)
+            resp.set_cookie(COOKIE_NAME, auth.token, httponly=True, samesite="lax",
+                            max_age=30 * 24 * 3600)
+            return resp
+        return RedirectResponse("/login?error=1", status_code=303)
+
+    @app.get("/logout")
+    def logout() -> Response:
+        resp = RedirectResponse("/login" if auth.enabled else "/", status_code=303)
+        resp.delete_cookie(COOKIE_NAME)
+        return resp
+
+    @app.get("/")
+    def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/state")
+    def state() -> dict:
+        return manager.state()
+
+    # ------------------------------------------------------------- commands
+
+    @app.post("/api/units/{name}/command")
+    async def command(name: str, cmd: Command) -> dict:
+        if name not in manager.units:
+            raise HTTPException(status_code=404, detail=f"unknown unit {name!r}")
+        changes: dict[str, Any] = cmd.model_dump(exclude_none=True)
+        if not changes:
+            raise HTTPException(status_code=400, detail="empty command")
+        if changes.get("mode") and changes["mode"] not in VALID_MODES:
+            raise HTTPException(status_code=400, detail=f"invalid mode {changes['mode']!r}")
+        if changes.get("fan") and changes["fan"] not in VALID_FANS:
+            raise HTTPException(status_code=400, detail=f"invalid fan {changes['fan']!r}")
+        if "target_temp" in changes:
+            unit = manager.units[name]
+            low, high = 18.0, 30.0
+            aircon = unit.snapshot().get("aircon") or {}
+            if aircon.get("setpoint_range"):
+                low, high = aircon["setpoint_range"]
+            t = changes["target_temp"]
+            if not (low <= t <= high):
+                raise HTTPException(
+                    status_code=400, detail=f"target_temp must be between {low} and {high}"
+                )
+        manager.request_command(name, changes)
+        return {"status": "queued", "unit": name, "changes": changes}
+
+    # ---------------------------------------------------------- management
+
+    async def _do_probe(host: str, port: int) -> dict:
+        try:
+            return await asyncio.wait_for(
+                probe(manager.session, host, port), timeout=PROBE_TIMEOUT
+            )
+        except (WfRacError, OSError, asyncio.TimeoutError) as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"probe of {host}:{port} failed — is the module powered on and reachable? ({exc})",
+            ) from exc
+
+    def _find_by_mac(mac: str | None) -> UnitConfig | None:
+        if not mac:
+            return None
+        for u in manager.config.units:
+            if u.mac and u.mac.lower() == mac.lower():
+                return u
+        return None
+
+    @app.post("/api/units")
+    async def add_unit(body: UnitAdd) -> dict:
+        name = body.name.strip()
+        host = body.host.strip()
+        if not name or not host:
+            raise HTTPException(status_code=400, detail="name and host are required")
+        if name in manager.units:
+            raise HTTPException(status_code=409, detail=f"a unit named {name!r} already exists")
+        if any(u.host == host for u in manager.config.units):
+            raise HTTPException(status_code=409, detail=f"{host} is already configured")
+
+        info = await _do_probe(host, body.port)
+        existing = _find_by_mac(info.get("mac"))
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"this module is already configured as {existing.name!r}",
+            )
+
+        ucfg = UnitConfig(
+            name=name,
+            host=host,
+            port=body.port,
+            indoor_temp_offset=body.indoor_temp_offset,
+            mac=str(info.get("mac") or ""),
+        )
+        if known is not None and ucfg.mac:
+            known.add(ucfg.mac)
+        manager.config.units.append(ucfg)
+        save_config(manager.config)
+        manager.add_unit(ucfg)
+        homekit.add_unit(ucfg)
+        LOGGER.info("unit %r added at %s:%d", name, host, body.port)
+        return {"status": "added", "unit": ucfg.name, "probe": info}
+
+    @app.patch("/api/units/{name}")
+    async def update_unit(name: str, body: UnitUpdate) -> dict:
+        unit = manager.units.get(name)
+        if unit is None:
+            raise HTTPException(status_code=404, detail=f"unknown unit {name!r}")
+        ucfg = unit.config
+        changes = body.model_dump(exclude_none=True)
+        if not changes:
+            raise HTTPException(status_code=400, detail="nothing to update")
+
+        new_name = (changes.get("name") or "").strip() or name
+        if new_name != name and new_name in manager.units:
+            raise HTTPException(status_code=409, detail=f"a unit named {new_name!r} already exists")
+        new_host = (changes.get("host") or "").strip() or ucfg.host
+        if new_host != ucfg.host and any(u.host == new_host for u in manager.config.units if u.name != name):
+            raise HTTPException(status_code=409, detail=f"{new_host} is already configured")
+
+        host_changed = new_host != ucfg.host or (changes.get("port") is not None and changes["port"] != ucfg.port)
+        ucfg.name = new_name
+        ucfg.host = new_host
+        if changes.get("port") is not None:
+            ucfg.port = changes["port"]
+        if changes.get("indoor_temp_offset") is not None:
+            ucfg.indoor_temp_offset = changes["indoor_temp_offset"]
+        if host_changed:
+            ucfg.mac = ""  # different address => identity unknown until re-probed
+
+        save_config(manager.config)
+        if new_name != name:
+            manager.rename_unit(name, new_name)
+            homekit.rename_unit(name, new_name)
+        if host_changed:
+            unit.reconfigure(ucfg)
+        else:
+            unit.set_name(new_name)
+            unit.set_offset(ucfg.indoor_temp_offset)
+            homekit.set_offset(new_name, ucfg.indoor_temp_offset)
+        return {"status": "updated", "unit": new_name}
+
+    @app.delete("/api/units/{name}")
+    async def delete_unit(name: str) -> dict:
+        if name not in manager.units:
+            raise HTTPException(status_code=404, detail=f"unknown unit {name!r}")
+        manager.remove_unit(name)  # also drops it from config.units
+        save_config(manager.config)
+        homekit.remove_unit(name)
+        LOGGER.info("unit %r removed", name)
+        return {"status": "removed", "unit": name}
+
+    # -------------------------------------------------------------- homekit
+
+    @app.get("/api/homekit")
+    def homekit_info() -> dict:
+        return {
+            "paired": homekit.paired,
+            "pin": homekit.pin,
+            "name": manager.config.home_name,
+            "units": list(manager.units),
+        }
+
+    @app.get("/api/homekit/qr.svg")
+    def homekit_qr() -> Response:
+        payload = homekit.setup_payload
+        if not payload:
+            raise HTTPException(status_code=503, detail="homekit bridge not built")
+        img = qrcode.make(payload, image_factory=qrcode.image.svg.SvgPathImage)
+        buf = io.BytesIO()
+        img.save(buf)
+        return Response(content=buf.getvalue(), media_type="image/svg+xml")
+
+    # ---------------------------------------------------------------- scan
+
+    @app.get("/api/scan")
+    async def scan(timeout: float = 6.0) -> dict:
+        """Find modules: targeted resolves of known MACs first (reliable),
+        then a best-effort browse burst for brand-new ones, then read-only
+        probes. Known-but-unreachable MACs are reported separately."""
+        # MACs worth a direct instance query: registry + configured units.
+        macs: set[str] = set()
+        if known is not None:
+            macs.update(known.all())
+        for u in manager.config.units:
+            if u.mac:
+                macs.add(u.mac.lower())
+
+        found: dict[str, dict] = {}  # mac -> module dict (targeted results win)
+        if macs:
+            unresolved = sorted(macs)
+            for attempt in range(2):  # the modules answer mDNS sporadically
+                results = await discovery.resolve_many(unresolved, timeout=4.0)
+                unresolved = [m for m, info in results.items() if info is None]
+                for mac, info in results.items():
+                    if info is None or mac in found:
+                        continue
+                    if known is not None:
+                        known.add(mac)
+                    found[mac] = {**info, "source": "known"}
+                if not unresolved or attempt == 1:
+                    break
+                await asyncio.sleep(0.3)
+            unreachable = unresolved
+        else:
+            unreachable = []
+
+        # Best-effort browse burst for modules nobody has seen before.
+        for m in await discovery.scan(timeout):
+            mac = str(m.get("name", "")).lower()
+            if not mac or mac in found:
+                continue
+            if known is not None:
+                known.add(mac)
+            found[mac] = {**m, "source": "browse"}
+
+        # A module that missed its targeted query may still turn up in the browse.
+        unreachable = [mac for mac in unreachable if mac not in found]
+
+        async def enrich(m: dict) -> dict:
+            addrs = m.get("addresses") or []
+            if not addrs:
+                return {**m, "probe": None, "probe_error": "no address resolved"}
+            host = addrs[0]
+            try:
+                info = await asyncio.wait_for(
+                    probe(manager.session, host, m.get("port") or 51443),
+                    timeout=PROBE_TIMEOUT,
+                )
+                if known is not None and info.get("mac"):
+                    known.add(str(info["mac"]))
+                return {**m, "probe": info, "probe_error": None}
+            except (WfRacError, OSError, asyncio.TimeoutError) as exc:
+                return {**m, "probe": None, "probe_error": str(exc)}
+
+        ordered = sorted(found.items(), key=lambda kv: (kv[1].get("source") != "known", kv[0]))
+        enriched = await asyncio.gather(*(enrich(m) for _, m in ordered))
+        # mark modules that are already configured
+        for m in enriched:
+            mac = (m.get("probe") or {}).get("mac") or m.get("name")
+            host = (m.get("addresses") or [""])[0]
+            m["configured"] = any(
+                (u.mac and mac and u.mac.lower() == str(mac).lower()) or u.host == host
+                for u in manager.config.units
+            )
+        return {"modules": enriched, "unreachable": unreachable}
+
+    # ----------------------------------------------------------- websocket
+
+    @app.websocket("/ws")
+    async def ws(websocket: WebSocket) -> None:
+        if auth.enabled and not auth.check_cookie(websocket.cookies.get(COOKIE_NAME)):
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        queue = manager.add_ws_client()
+        try:
+            await websocket.send_json(manager.state())
+            while True:
+                state = await queue.get()
+                await websocket.send_json(state)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            manager.remove_ws_client(queue)
+
+    return app
