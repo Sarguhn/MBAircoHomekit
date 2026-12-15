@@ -7,7 +7,7 @@
 #   - Remote:    put `COMPOSE_PROFILES=remote` + your tunnel token in .env
 #                and the `cloudflared` service starts alongside it.
 #
-# BOTH services use host networking ON PURPOSE:
+# BOTH network services use host networking ON PURPOSE:
 #   - airco needs LAN multicast for HomeKit mDNS advertising, WF-RAC module
 #     discovery/announcements and the passive known-module listener.
 #   - cloudflared then reaches the app at http://127.0.0.1:8090 (its own
@@ -15,16 +15,34 @@
 #     hostname is configured with that same URL.
 #
 # Before first start:
-#   1. copy config.yaml next to this file (see DEPLOY.md)
-#   2. create .env from .env.example with your tunnel token
-#   3. make sure the ./data folder exists (it will be created on start too)
+#   1. cp config.example.yaml config.yaml and edit it (see DEPLOY.md)
+#   2. create .env from .env.example (tunnel token, COMPOSE_PROFILES)
+#   3. let the app user (uid 1000) write your files:
+#        sudo chown 1000:1000 config.yaml
+#      ./data is re-chowned automatically by the one-shot airco-init service.
 
 services:
+  # One-shot root helper: the app runs as uid 1000 (see Dockerfile), but the
+  # host ./data folder is often root-owned (File Station/SMB copies, or
+  # auto-created by Docker when missing). Without this, the container
+  # crash-loops with "unable to open database file". Runs once, then exits.
+  airco-init:
+    image: busybox:latest
+    container_name: airco-init
+    user: root
+    command: ["sh", "-c", "chown -R 1000:1000 /data && chmod 755 /data"]
+    volumes:
+      - ./data:/data
+    restart: "no"
+
   airco:
     build: .
     container_name: airco
     network_mode: host
     restart: unless-stopped
+    depends_on:
+      airco-init:
+        condition: service_completed_successfully
     environment:
       # Optional override for the web UI login password (config.yaml web.password
       # is used when this is empty). Leave unset unless you prefer env-based secrets.

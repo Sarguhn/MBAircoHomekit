@@ -98,6 +98,11 @@ like everyone else; simplest and safest).
      the whole `airco/` folder (including `airco/static/`), the whole
      `scripts/` folder, `config.yaml` **and** the whole `data/` folder (see 2.3).
 
+   Either way, let the container's app user (uid 1000) write your files:
+   `sudo chown 1000:1000 config.yaml` and `sudo chown -R 1000:1000 data`.
+   The one-shot `airco-init` service re-chowns `./data` automatically on
+   every start, so the `config.yaml` step is the one that matters.
+
 ### 2.2 Configure the secret
 
 3. In the project folder, copy `.env.example` to `.env` (save with **LF** line
@@ -198,6 +203,13 @@ same build — just without the tunnel:
 
 ## Troubleshooting
 
+- **Container crash-loops with `sqlite3.OperationalError: unable to open
+  database file`** — `./data` (or `config.yaml`) is not writable by the
+  container's app user (uid 1000), e.g. after copying files via File
+  Station. Fix: `sudo chown -R 1000:1000 data && sudo chown 1000:1000
+  config.yaml`, then restart the project. The one-shot `airco-init`
+  service normally prevents this for `data/`, and current builds degrade
+  gracefully (temp-file statistics) instead of crashing.
 - **A unit shows "reconnecting"** — normal for a few minutes after the module
   re-associates WiFi (it does this about hourly by design). It recovers on its
   own; the passive listener re-learns its address.

@@ -35,6 +35,7 @@ import json
 import logging
 import math
 import sqlite3
+import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -91,20 +92,45 @@ CREATE TABLE IF NOT EXISTS meta (
 class HistoryStore:
     """Thread-safe SQLite time series of polled unit states."""
 
-    def __init__(self, db_path: Path) -> None:
-        db_path = Path(db_path)
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(str(db_path), check_same_thread=False)
+    def _open(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(str(path), check_same_thread=False)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.executescript(_SCHEMA)
         self._db.commit()
-        self._lock = threading.RLock()
-        self._last_ts: dict[str, float] = {}  # per-unit dedup of stale snapshots
-        self._reported: set[str] = {
+        self._reported = {
             row[0].split(":", 1)[1]
             for row in self._db.execute("SELECT key FROM meta WHERE key LIKE 'reported:%'")
         }
+
+    def __init__(self, db_path: Path) -> None:
+        db_path = Path(db_path)
+        self.db_path = db_path
+        self.degraded = False  # True when the requested path was unusable
+        self._lock = threading.RLock()
+        self._last_ts: dict[str, float] = {}  # per-unit dedup of stale snapshots
+        try:
+            self._open(db_path)
+            return
+        except (sqlite3.Error, OSError) as exc:
+            LOGGER.warning(
+                "history DB %s unusable (%s) — statistics fall back to a temp file",
+                db_path, exc,
+            )
+        # Never crash-loop the controller over statistics: temp dir first,
+        # memory as the last resort. Both are lost on restart/rebuild.
+        fallback = Path(tempfile.gettempdir()) / "airco-history.db"
+        try:
+            self._open(fallback)
+            self.db_path = fallback
+            self.degraded = True
+            return
+        except (sqlite3.Error, OSError) as exc:
+            LOGGER.warning("fallback %s unusable (%s) — memory-only history", fallback, exc)
+        self._open(Path(":memory:"))
+        self.db_path = Path(":memory:")
+        self.degraded = True
 
     # ------------------------------------------------------------- writing
 

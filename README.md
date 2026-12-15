@@ -71,6 +71,12 @@ Updates for every deployment: `git pull` + rebuild. `config.yaml` and `data/`
 are per-site volumes — never committed, never shared between homes (each site
 gets its own random PIN/password and its own operator identity).
 
+**Storage & permissions**: the container runs as uid 1000. A one-shot
+`airco-init` service re-chowns `./data` before the app starts; `config.yaml`
+needs a one-time `sudo chown 1000:1000 config.yaml`. If the data dir is still
+unwritable the app degrades gracefully (statistics fall back to a temp file,
+login sessions to memory) instead of crash-looping.
+
 ## Configuration (`config.yaml`)
 
 | key | meaning |
@@ -86,6 +92,7 @@ gets its own random PIN/password and its own operator identity).
 | `units[].host` | module IP (reserve it in DHCP) |
 | `units[].indoor_temp_offset` | degrees added to indoor temp in HomeKit (sensor reads ~1–3 °C high when off; use e.g. `-2`) |
 | `units[].mac` | module MAC, filled in automatically when adding via the UI (used to reject duplicates) |
+| `units[].outdoor_group` | free-text label of the outdoor unit this indoor unit shares (multi-split). Same label = energy statistics are counted once (set it in the Manage tab) |
 
 Units are managed from the **Manage** tab (add with probe / rename / edit /
 remove); the table above is what the UI writes back to `config.yaml`.
@@ -99,7 +106,8 @@ remove); the table above is what the UI writes back to `config.yaml`.
   (phase 2).
 - **Data**: `data/identity.json` (our operator identity — keep it or the
   module sees a new client), `data/homekit.state` (pairing; delete to
-  re-pair).
+  re-pair), `data/history.db` (statistics time series; delete to start
+  fresh). The whole folder is per-site state — never share it between homes.
 
 ## Notes / limits of the WF-RAC protocol
 
@@ -118,4 +126,9 @@ remove); the table above is what the UI writes back to `config.yaml`.
 - [x] Phase B: Docker image
 - [x] Phase C: deploy on Synology (Container Manager, host networking)
 - [x] Remote access via Cloudflare Tunnel + Access (LAN-only variant also supported)
-- [ ] Phase 2: scheduling, MQTT, energy history
+- [x] Web UI login (password + session cookie), randomized HomeKit PIN
+- [x] Statistics tab: activity over time, mode breakdown, measured energy from
+      unit counters with multi-split dedup (outdoor-unit groups), runs + kWh/run
+- [ ] Scheduling (weekly timers), MQTT export
+- [ ] Polish: expired-session browsers should redirect to /login instead of
+      retrying the WebSocket forever; CSV export of statistics

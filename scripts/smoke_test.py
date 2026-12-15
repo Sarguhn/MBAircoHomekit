@@ -395,6 +395,27 @@ async def main() -> None:
             check("vendor chart.js served",
                   r.status == 200 and len(body) > 100000 and "javascript" in r.headers.get("Content-Type", ""))
 
+        print("\nHistory fallback (unwritable path):")
+        blocker = Path(__file__).parent / "smoke_blocker_file"
+        blocker.write_text("x", encoding="utf-8")
+        try:
+            bad = HistoryStore(blocker / "sub" / "history.db")  # parent is a file
+            check("history degrades instead of crashing", bad.degraded)
+            t = time.time()
+            for ts, el in ((t, 0.25), (t + 60, 0.5)):
+                bad.record("FbUnit", {"online": True, "updated_at": ts, "aircon": {
+                    "operation": True, "mode": "cool", "fan": "auto",
+                    "compressor_running": True, "indoor_temp": 22.0,
+                    "target_temp": 22.0, "electric": el}})
+            fb = bad.stats(["FbUnit"], 1, {"FbUnit": ""}, 20.0)
+            kwh_fb = sum(fb["totals"]["kwh"].values())
+            check("fallback store records + queries", abs(kwh_fb - 0.25) < 0.001, str(kwh_fb))
+            bad.close()
+            if bad.degraded and bad.db_path.name != ":memory:":
+                bad.db_path.unlink(missing_ok=True)
+        finally:
+            blocker.unlink(missing_ok=True)
+
     server.should_exit = True
     await serve_task
     await homekit.stop()
