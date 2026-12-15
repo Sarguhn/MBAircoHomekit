@@ -20,6 +20,11 @@ class UnitConfig:
     port: int = 51443
     indoor_temp_offset: float = 0.0
     mac: str = ""  # module MAC (from probe); used for duplicate detection
+    # Free-text label of the outdoor unit this indoor unit shares (multi-split).
+    # Units with the same label have their energy statistics deduplicated
+    # (every running indoor unit's counter reports the WHOLE outdoor
+    # consumption). Empty = solo system / not linked.
+    outdoor_group: str = ""
 
 
 @dataclasses.dataclass
@@ -56,6 +61,9 @@ _HEADER = """\
 #   indoor_temp_offset: degrees ADDED to the reported indoor temperature in the
 #         Home app (use a negative value if the sensor reads high, e.g. -2)
 #   mac: module MAC address, filled in automatically when adding via the UI
+#   outdoor_group: free-text label of the outdoor unit this indoor unit shares
+#         (multi-split). Units with the same label get their energy statistics
+#         deduplicated. Empty = solo system. Set in the Manage tab.
 """
 
 
@@ -78,6 +86,7 @@ def load_config(path: Path | None = None) -> Config:
                 port=int(u.get("port") or 51443),
                 indoor_temp_offset=float(u.get("indoor_temp_offset") or 0.0),
                 mac=str(u.get("mac") or ""),
+                outdoor_group=str(u.get("outdoor_group") or ""),
             )
         )
     return Config(
@@ -122,6 +131,8 @@ def save_config(config: Config, path: Path | None = None) -> None:
         lines.append(f'    host: "{u.host}"\n')
         lines.append(f"    port: {u.port}\n")
         lines.append(f"    indoor_temp_offset: {u.indoor_temp_offset:g}\n")
+        if u.outdoor_group:
+            lines.append(f'    outdoor_group: "{u.outdoor_group}"\n')
         if u.mac:
             lines.append(f'    mac: "{u.mac}"\n')
     tmp = path.with_suffix(".yaml.tmp")

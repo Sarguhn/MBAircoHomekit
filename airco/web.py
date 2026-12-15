@@ -57,6 +57,7 @@ class UnitAdd(BaseModel):
     host: str
     port: int = 51443
     indoor_temp_offset: float = 0.0
+    outdoor_group: str = ""
 
 
 class UnitUpdate(BaseModel):
@@ -64,6 +65,10 @@ class UnitUpdate(BaseModel):
     host: str | None = None
     port: int | None = None
     indoor_temp_offset: float | None = None
+    outdoor_group: str | None = None  # "" clears the group link
+
+
+STATS_RANGES = {"24h": 24.0, "7d": 24 * 7.0, "30d": 24 * 30.0, "12mo": 24 * 365.0}
 
 
 def create_app(
@@ -118,9 +123,36 @@ def create_app(
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.get("/vendor/chart.umd.min.js")
+    def vendor_chartjs() -> FileResponse:
+        # Chart.js 4.4.1 (MIT) — vendored so the UI works fully offline/LAN
+        return FileResponse(STATIC_DIR / "vendor" / "chart.umd.min.js")
+
     @app.get("/api/state")
     def state() -> dict:
         return manager.state()
+
+    @app.get("/api/stats")
+    def stats(range: str = "7d", units: str = "") -> dict:
+        """Aggregated statistics: activity (on/mode seconds) per unit and
+        energy deduplicated per outdoor-unit group."""
+        hours = STATS_RANGES.get(range.strip().lower())
+        if hours is None:
+            raise HTTPException(status_code=400, detail=f"invalid range {range!r}")
+        if manager.history is None:
+            raise HTTPException(status_code=503, detail="statistics history disabled")
+        names: list[str] | None = None
+        want = [u.strip() for u in units.split(",") if u.strip()]
+        if want and want != ["all"]:
+            unknown = [u for u in want if u not in manager.units]
+            if unknown:
+                raise HTTPException(
+                    status_code=404, detail=f"unknown unit(s): {', '.join(unknown)}"
+                )
+            names = want
+        return manager.history.stats(
+            names, hours, manager._group_map(), manager.config.poll_interval
+        )
 
     # ------------------------------------------------------------- commands
 
@@ -195,6 +227,7 @@ def create_app(
             port=body.port,
             indoor_temp_offset=body.indoor_temp_offset,
             mac=str(info.get("mac") or ""),
+            outdoor_group=(body.outdoor_group or "").strip(),
         )
         if known is not None and ucfg.mac:
             known.add(ucfg.mac)
@@ -229,10 +262,20 @@ def create_app(
             ucfg.port = changes["port"]
         if changes.get("indoor_temp_offset") is not None:
             ucfg.indoor_temp_offset = changes["indoor_temp_offset"]
+        group_changed = False
+        if changes.get("outdoor_group") is not None:
+            new_group = changes["outdoor_group"].strip()
+            if new_group != ucfg.outdoor_group:
+                ucfg.outdoor_group = new_group
+                group_changed = True
         if host_changed:
             ucfg.mac = ""  # different address => identity unknown until re-probed
 
         save_config(manager.config)
+        if group_changed and manager.history is not None:
+            # rollups inside the raw window were deduplicated with the old
+            # grouping — rebuild them from raw samples with the new one
+            manager.history.invalidate_group_rollups()
         if new_name != name:
             manager.rename_unit(name, new_name)
             homekit.rename_unit(name, new_name)

@@ -261,6 +261,33 @@
   @keyframes fadein { from { opacity: 0; transform: translateY(4px); } }
   .spin-slow svg { animation: spin 3.2s linear infinite; }
 
+  /* ---------------------------------------------------------- statistics */
+  .stats-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+  .stats-controls .segmented { display: flex; gap: 3px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 3px; }
+  .stats-controls .segmented button { background: transparent; border: none; border-radius: 7px; color: var(--muted); padding: 6px 13px; font-size: 12.5px; cursor: pointer; }
+  .stats-controls .segmented button.active { background: var(--card3); color: var(--text); font-weight: 600; }
+  .stats-controls select {
+    background: var(--card); color: var(--text); border: 1px solid var(--line);
+    border-radius: 9px; padding: 7px 10px; font-size: 12.5px; font-family: inherit; max-width: 220px;
+  }
+  #stats-refresh { border: 1px solid var(--line); border-radius: 9px; background: var(--card2); color: var(--text); padding: 7px 13px; font-size: 12.5px; cursor: pointer; }
+  #stats-refresh:hover { border-color: var(--accent); }
+  .stats-chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  .sum-chip {
+    background: var(--card); border: 1px solid var(--line); border-radius: 11px;
+    padding: 8px 13px; font-size: 11.5px; color: var(--muted);
+    display: flex; flex-direction: column; gap: 3px; min-width: 104px;
+  }
+  .sum-chip b { font-size: 15px; color: var(--text); font-variant-numeric: tabular-nums; }
+  .stats-status { color: var(--muted); font-size: 13px; padding: 6px 2px; }
+  .stats-status.error { color: var(--err); }
+  .chart-card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 14px; }
+  .chart-card h3 { margin: 0 0 10px; font-size: 13.5px; font-weight: 650; }
+  .chart-card .chart-wrap { position: relative; height: 250px; }
+  .chart-card .chart-wrap.short { height: 210px; }
+  .chart-card.chart-narrow { max-width: 460px; margin-left: auto; margin-right: auto; }
+  .stats-note { color: var(--muted); font-size: 11px; line-height: 1.5; margin-top: 10px; }
+
   @media (max-width: 430px) {
     main { padding: 14px 12px 32px; }
     .grid { grid-template-columns: 1fr; gap: 14px; }
@@ -276,6 +303,7 @@
   <h1 id="title">Airco</h1>
   <div class="tabs" role="tablist">
     <button id="tab-control" class="active" role="tab" aria-selected="true">Control</button>
+    <button id="tab-stats" role="tab" aria-selected="false">Statistics</button>
     <button id="tab-manage" role="tab" aria-selected="false">Manage</button>
   </div>
   <span class="conn"><span class="dot" id="conn-dot"></span><span id="conn-text">connecting…</span></span>
@@ -302,7 +330,7 @@
     <section class="manage-section">
       <h2>Configured devices</h2>
       <div class="manage-list" id="configured-list"></div>
-      <div class="hint" style="margin-top:8px">Renaming updates the name shown in the iOS Home app (no re-pairing needed). Changing the host reconnects to the new address.</div>
+      <div class="hint" style="margin-top:8px">Renaming updates the name shown in the iOS Home app (no re-pairing needed). Changing the host reconnects to the new address. On a multi-split, give units the same "Outdoor unit" label so their energy statistics are counted once instead of per indoor unit.</div>
       <div id="manage-msg"></div>
     </section>
 
@@ -321,7 +349,28 @@
       <div id="scan-results"></div>
     </section>
   </div>
+
+  <div id="view-stats" style="display:none">
+    <div class="stats-controls">
+      <div class="segmented" id="stats-range" role="group" aria-label="Time range">
+        <button data-range="24h">24 h</button>
+        <button data-range="7d" class="active">7 d</button>
+        <button data-range="30d">30 d</button>
+        <button data-range="12mo">12 mo</button>
+      </div>
+      <select id="stats-unit" aria-label="Unit"></select>
+      <button class="ghost" id="stats-refresh">Refresh</button>
+    </div>
+    <div class="stats-chips" id="stats-chips"></div>
+    <div class="stats-status" id="stats-status">loading…</div>
+    <div id="stats-charts" style="display:none">
+      <div class="chart-card"><h3>Activity — hours on, by mode</h3><div class="chart-wrap"><canvas id="chart-activity"></canvas></div></div>
+      <div class="chart-card"><h3>Energy — kWh per outdoor unit</h3><div class="chart-wrap"><canvas id="chart-energy"></canvas></div><div class="stats-note" id="stats-note"></div></div>
+      <div class="chart-card chart-narrow"><h3>Mode distribution</h3><div class="chart-wrap short"><canvas id="chart-modes"></canvas></div></div>
+    </div>
+  </div>
 </main>
+<script src="/vendor/chart.umd.min.js"></script>
 <script>
 "use strict";
 const MODES = [
@@ -364,6 +413,7 @@ const ICONS = {
   warn:   `<svg ${SWGI}><path d="M12 3.5L2.5 20h19z"/><path d="M12 9.5v4.5"/><path d="M12 17.2v.3"/></svg>`,
   vud:    `<svg ${SWGI}><path d="M12 3v18"/><path d="M8.5 6.5L12 3l3.5 3.5"/><path d="M8.5 17.5L12 21l3.5-3.5"/></svg>`,
   vlr:    `<svg ${SWGI}><path d="M3 12h18"/><path d="M6.5 8.5L3 12l3.5 3.5"/><path d="M17.5 8.5L21 12l-3.5 3.5"/></svg>`,
+  zap:    `<svg ${SWGI}><path d="M13 2L4.5 13.5H11L9.5 22L19 10.5H12.5L13 2z"/></svg>`,
 };
 function icon(name, cls) {
   const svg = ICONS[name] || "";
@@ -385,20 +435,25 @@ function el(tag, cls, text) {
 }
 
 // ------------------------------------------------------------------- tabs
-const tabControl = document.getElementById("tab-control");
-const tabManage = document.getElementById("tab-manage");
+const TABS = [
+  ["tab-control", "view-control", "control"],
+  ["tab-stats", "view-stats", "stats"],
+  ["tab-manage", "view-manage", "manage"],
+];
 function showTab(which) {
-  const control = which === "control";
-  tabControl.classList.toggle("active", control);
-  tabManage.classList.toggle("active", !control);
-  tabControl.setAttribute("aria-selected", String(control));
-  tabManage.setAttribute("aria-selected", String(!control));
-  document.getElementById("view-control").style.display = control ? "" : "none";
-  document.getElementById("view-manage").style.display = control ? "none" : "";
-  if (!control) renderManage(true);
+  for (const [btnId, viewId, name] of TABS) {
+    const active = which === name;
+    const btn = document.getElementById(btnId);
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+    document.getElementById(viewId).style.display = active ? "" : "none";
+  }
+  if (which === "manage") renderManage(true);
+  if (which === "stats") loadStats();
 }
-tabControl.onclick = () => showTab("control");
-tabManage.onclick = () => showTab("manage");
+for (const [btnId, , name] of TABS) {
+  document.getElementById(btnId).onclick = () => showTab(name);
+}
 
 // --------------------------------------------------------------- websocket
 function wsConnect() {
@@ -546,7 +601,7 @@ function cardSig(u, raw) {
     fmt(a.indoor_temp), fmt(a.outdoor_temp), a.indoor_humidity,
     a.error_code || "", a.error_text || "", !!a.compressor_running,
     a.swing_vertical, a.swing_horizontal, a.swing_horizontal_supported,
-    a.setpoint_range, hasPending(u.name),
+    a.setpoint_range, hasPending(u.name), a.electric, u.outdoor_group || "",
     !!openVanes[u.name + ":v"], !!openVanes[u.name + ":h"],
   ]);
 }
@@ -637,6 +692,7 @@ function cardEl(u, raw) {
   sub.appendChild(el("span", "status-dot" + (online ? " on" : "")));
   let subText = online ? "Online" : "Offline";
   if (online && a.indoor_temp != null) subText += ` · room ${a.indoor_temp.toFixed(1)} °C`;
+  if (u.outdoor_group) subText += ` · ${u.outdoor_group}`;
   sub.appendChild(el("span", null, subText));
   if (hasPending(u.name)) {
     const s = el("span", "sending");
@@ -776,6 +832,7 @@ function cardEl(u, raw) {
   stats.appendChild(statChip(ICONS.thermo, "Indoor", a.indoor_temp != null ? a.indoor_temp.toFixed(1) + " °C" : "—"));
   stats.appendChild(statChip(ICONS.home, "Outdoor", a.outdoor_temp != null ? a.outdoor_temp.toFixed(1) + " °C" : "—"));
   if (a.indoor_humidity != null) stats.appendChild(statChip(ICONS.drop, "Humidity", a.indoor_humidity + " %"));
+  if (a.electric != null) stats.appendChild(statChip(ICONS.zap, "Since power-on", Number(a.electric).toFixed(2) + " kWh"));
   if (a.compressor_running) {
     const s = el("span", "stat");
     s.innerHTML = `<span class="pulse"></span><b>Compressor running</b>`;
@@ -807,7 +864,7 @@ function renderManage(force) {
   if (!state) return;
   const view = document.getElementById("view-manage");
   const visible = view && view.style.display !== "none";
-  const sig = JSON.stringify(state.units.map((u) => [u.name, u.host, u.indoor_temp_offset, u.online, u.registered]));
+  const sig = JSON.stringify(state.units.map((u) => [u.name, u.host, u.indoor_temp_offset, u.outdoor_group || "", u.online, u.registered]));
   if (!force) {
     if (!visible) { manageDirty = true; return; } // hidden: catch up when the tab opens
     if (sig === manageSig && !manageDirty) return; // nothing changed
@@ -818,6 +875,12 @@ function renderManage(force) {
   manageDirty = false;
   const list = document.getElementById("configured-list");
   list.textContent = "";
+  let dl = document.getElementById("group-list");
+  if (!dl) { dl = document.createElement("datalist"); dl.id = "group-list"; document.body.appendChild(dl); }
+  dl.textContent = "";
+  for (const g of new Set(state.units.map((u) => (u.outdoor_group || "").trim()).filter(Boolean))) {
+    const o = document.createElement("option"); o.value = g; dl.appendChild(o);
+  }
   if (!state.units.length) {
     list.innerHTML = '<div class="empty">Nothing configured yet.</div>';
     return;
@@ -846,6 +909,16 @@ function renderManage(force) {
     offInput.value = u.indoor_temp_offset ?? 0;
     offField.append(offLabel, offInput);
 
+    const grpField = document.createElement("div"); grpField.className = "field";
+    const grpLabel = document.createElement("span"); grpLabel.textContent = "Outdoor unit";
+    const grpInput = document.createElement("input");
+    grpInput.type = "text"; grpInput.className = "group";
+    grpInput.value = u.outdoor_group || "";
+    grpInput.placeholder = "shared outside unit";
+    grpInput.setAttribute("list", "group-list");
+    grpInput.title = "Multi-split: units sharing this label get their energy statistics deduplicated (each counter reports the whole outdoor unit's consumption). Leave empty for a solo system.";
+    grpField.append(grpLabel, grpInput);
+
     const grow = document.createElement("div"); grow.className = "grow";
     const meta = document.createElement("div");
     meta.className = "hint";
@@ -863,6 +936,8 @@ function renderManage(force) {
       if (newName && newName !== u.name) body.name = newName;
       if (newHost && newHost !== (u.host || "").split(":")[0]) body.host = newHost;
       if (!Number.isNaN(newOffset) && newOffset !== (u.indoor_temp_offset ?? 0)) body.indoor_temp_offset = newOffset;
+      const newGroup = grpInput.value.trim();
+      if (newGroup !== (u.outdoor_group || "")) body.outdoor_group = newGroup;
       if (!Object.keys(body).length) { manageMsg("No changes.", true); return; }
       try {
         await api(`/api/units/${encodeURIComponent(u.name)}`, "PATCH", body);
@@ -881,7 +956,7 @@ function renderManage(force) {
       } catch (err) { manageMsg(err.message, false); }
     };
 
-    item.append(nameField, hostField, offField, grow, saveBtn, delBtn);
+    item.append(nameField, hostField, offField, grpField, grow, saveBtn, delBtn);
     list.appendChild(item);
   }
 }
@@ -962,6 +1037,210 @@ function renderScan() {
     results.appendChild(item);
   });
 }
+
+// ------------------------------------------------------------- statistics
+const MODE_COLORS = { auto: "#a78bfa", cool: "#38bdf8", heat: "#fb923c", dry: "#2dd4bf", fan: "#8fce9f" };
+const GROUP_COLORS = ["#4da3ff", "#fb923c", "#3ecf8e", "#a78bfa", "#f5a623", "#2dd4bf", "#ff6b6b", "#8fce9f"];
+let statsRange = "7d";
+let statsUnit = "all";
+const statsCharts = {};
+if (window.Chart) {
+  Chart.defaults.color = "#8b98a5";
+  Chart.defaults.borderColor = "rgba(42,52,65,.55)";
+  Chart.defaults.font.family = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+}
+
+function fmtHours(s) {
+  const h = s / 3600;
+  if (h >= 10) return h.toFixed(0) + " h";
+  if (h >= 1) return h.toFixed(1) + " h";
+  return Math.round(s / 60) + " min";
+}
+function bucketLabel(t, bs) {
+  const d = new Date(t * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  if (bs <= 600) return `${p(d.getHours())}:${p(d.getMinutes())}`;
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${p(d.getHours())}h`;
+}
+function statsParams() {
+  const p = new URLSearchParams({ range: statsRange });
+  if (statsUnit !== "all") p.set("units", statsUnit);
+  return p.toString();
+}
+function sumChip(label, value) {
+  const c = el("div", "sum-chip");
+  c.appendChild(el("span", null, label));
+  c.appendChild(el("b", null, value));
+  return c;
+}
+function fillUnitSelect() {
+  const sel = document.getElementById("stats-unit");
+  const names = state ? state.units.map((u) => u.name) : [];
+  const sig = names.join("|");
+  if (sel.dataset.sig === sig) return;
+  sel.dataset.sig = sig;
+  sel.textContent = "";
+  const all = document.createElement("option");
+  all.value = "all";
+  all.textContent = "All units (combined)";
+  sel.appendChild(all);
+  for (const n of names) {
+    const o = document.createElement("option");
+    o.value = n;
+    o.textContent = n;
+    sel.appendChild(o);
+  }
+  if (![...sel.options].some((o) => o.value === statsUnit)) statsUnit = "all";
+  sel.value = statsUnit;
+}
+async function loadStats() {
+  fillUnitSelect();
+  const statusEl = document.getElementById("stats-status");
+  const chartsEl = document.getElementById("stats-charts");
+  statusEl.className = "stats-status";
+  chartsEl.style.display = "none";
+  if (!window.Chart) {
+    statusEl.className = "stats-status error";
+    statusEl.textContent = "Chart library failed to load — reload the page.";
+    statusEl.style.display = "";
+    return;
+  }
+  statusEl.textContent = "loading…";
+  statusEl.style.display = "";
+  try {
+    const data = await api(`/api/stats?${statsParams()}`, "GET");
+    renderStats(data);
+    statusEl.style.display = "none";
+    chartsEl.style.display = "";
+  } catch (err) {
+    statusEl.className = "stats-status error";
+    statusEl.textContent = `Statistics failed: ${err.message}`;
+    statusEl.style.display = "";
+  }
+}
+
+function chartOpts(stacked, yFmt) {
+  return {
+    responsive: true, maintainAspectRatio: false, animation: false,
+    interaction: { mode: "index", intersect: false },
+    plugins: {
+      legend: { labels: { color: "#8b98a5", boxWidth: 12, font: { size: 11 } } },
+      tooltip: { backgroundColor: "#1f2833", borderColor: "#2a3441", borderWidth: 1, titleColor: "#e9eef3", bodyColor: "#e9eef3" },
+    },
+    scales: {
+      x: { stacked, ticks: { color: "#8b98a5", maxRotation: 0, autoSkip: true, font: { size: 10 } } },
+      y: { stacked, beginAtZero: true, ticks: { color: "#8b98a5", callback: yFmt, font: { size: 10 } } },
+    },
+  };
+}
+function mkChart(id, cfg) {
+  if (statsCharts[id]) statsCharts[id].destroy();
+  statsCharts[id] = new Chart(document.getElementById(id), cfg);
+}
+function renderStats(data) {
+  const bs = data.bucket_seconds || 600;
+  const tsList = [...new Set((data.activity || []).map((r) => r.t))].sort((a, b) => a - b);
+  const idx = new Map(tsList.map((t, i) => [t, i]));
+  const labels = tsList.map((t) => bucketLabel(t, bs));
+  const groups = Object.keys(data.groups || {});
+
+  const modeTotals = {};
+  for (const m of Object.keys(MODE_COLORS)) modeTotals[m] = tsList.map(() => 0);
+  for (const row of data.activity || []) {
+    const i = idx.get(row.t);
+    if (i === undefined) continue;
+    for (const [m, s] of Object.entries(row.modes || {})) {
+      if (m in modeTotals) modeTotals[m][i] += s / 3600;
+    }
+  }
+  const actDs = Object.keys(MODE_COLORS)
+    .filter((m) => modeTotals[m].some((v) => v > 0))
+    .map((m) => ({
+      label: m[0].toUpperCase() + m.slice(1),
+      data: modeTotals[m].map((v) => +v.toFixed(3)),
+      backgroundColor: MODE_COLORS[m], borderRadius: 2,
+    }));
+  const aOpts = chartOpts(true, (v) => v + " h");
+  aOpts.plugins.tooltip.callbacks = { label: (c) => `${c.dataset.label}: ${c.parsed.y.toFixed(1)} h` };
+  mkChart("chart-activity", { type: "bar", data: { labels, datasets: actDs }, options: aOpts });
+
+  const eTotals = {};
+  for (const g of groups) eTotals[g] = tsList.map(() => 0);
+  for (const row of data.energy || []) {
+    const i = idx.get(row.t);
+    if (i !== undefined && row.group in eTotals) eTotals[row.group][i] += row.kwh;
+  }
+  const ds = groups.map((g, gi) => ({
+    type: "bar", label: g, data: eTotals[g].map((v) => +v.toFixed(3)),
+    backgroundColor: GROUP_COLORS[gi % GROUP_COLORS.length], borderRadius: 2, yAxisID: "y",
+  }));
+  let run = 0;
+  const cum = tsList.map((_, i) => {
+    run += groups.reduce((s, g) => s + eTotals[g][i], 0);
+    return +run.toFixed(2);
+  });
+  ds.push({ type: "line", label: "Cumulative", data: cum, borderColor: "#e9eef3", borderWidth: 1.5, pointRadius: 0, tension: 0.25, yAxisID: "y1" });
+  const eOpts = chartOpts(true, (v) => Number(v).toFixed(1));
+  eOpts.scales.y1 = {
+    position: "right", beginAtZero: true, grid: { drawOnChartArea: false },
+    ticks: { color: "#8b98a5", callback: (v) => v.toFixed(0), font: { size: 10 } },
+  };
+  eOpts.plugins.tooltip.callbacks = { label: (c) => `${c.dataset.label}: ${Number(c.parsed.y).toFixed(2)} kWh` };
+  mkChart("chart-energy", { type: "bar", data: { labels, datasets: ds }, options: eOpts });
+
+  const modeSum = {};
+  for (const row of data.activity || []) {
+    for (const [m, s] of Object.entries(row.modes || {})) modeSum[m] = (modeSum[m] || 0) + s;
+  }
+  const mKeys = Object.keys(modeSum).filter((k) => modeSum[k] > 0);
+  mkChart("chart-modes", {
+    type: "doughnut",
+    data: {
+      labels: mKeys.map((m) => m[0].toUpperCase() + m.slice(1)),
+      datasets: [{ data: mKeys.map((m) => +(modeSum[m] / 3600).toFixed(2)), backgroundColor: mKeys.map((m) => MODE_COLORS[m]), borderColor: "#171e28", borderWidth: 2 }],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false, cutout: "58%",
+      plugins: {
+        legend: { position: "right", labels: { color: "#8b98a5", font: { size: 11 } } },
+        tooltip: { callbacks: { label: (c) => `${c.label}: ${c.parsed.toFixed(1)} h` } },
+      },
+    },
+  });
+
+  const chips = document.getElementById("stats-chips");
+  chips.textContent = "";
+  const t = data.totals || {};
+  const onTotal = Object.values(t.on_seconds || {}).reduce((s, v) => s + v, 0);
+  chips.appendChild(sumChip("On time", fmtHours(onTotal)));
+  const reported = t.energy_reported || [];
+  for (const g of groups) {
+    const members = data.groups[g] || [];
+    const gReported = members.some((u) => reported.includes(u));
+    const kwh = (t.kwh || {})[g] || 0;
+    chips.appendChild(sumChip(`Energy · ${g}`, gReported ? kwh.toFixed(1) + " kWh" : "not reported"));
+    const gRuns = members.reduce((s, u) => s + ((t.runs || {})[u] || 0), 0);
+    if (gReported && gRuns > 0) {
+      const avg = (t.avg_kwh_per_run || {})[g];
+      chips.appendChild(sumChip(`Runs · ${g}`, `${gRuns} · ~${avg != null ? avg.toFixed(2) : "?"} kWh/run`));
+    }
+  }
+  const shared = groups.filter((g) => (data.groups[g] || []).length > 1);
+  document.getElementById("stats-note").textContent =
+    "Energy comes from the units' own counters in 0.25 kWh steps: each run under-counts by up to 0.25 kWh and runs below 0.25 kWh show as 0." +
+    (shared.length ? " Units sharing an outdoor unit are counted once (their counters all report the whole outdoor consumption)." : "");
+}
+document.getElementById("stats-range").onclick = (ev) => {
+  const b = ev.target.closest("button[data-range]");
+  if (!b) return;
+  statsRange = b.dataset.range;
+  for (const x of document.getElementById("stats-range").querySelectorAll("button")) {
+    x.classList.toggle("active", x === b);
+  }
+  loadStats();
+};
+document.getElementById("stats-unit").onchange = (ev) => { statsUnit = ev.target.value; loadStats(); };
+document.getElementById("stats-refresh").onclick = () => loadStats();
 
 // ----------------------------------------------------------------- homekit
 fetch("/api/homekit").then(r => r.json()).then(hk => {

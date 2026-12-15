@@ -250,6 +250,7 @@ class AirconUnit:
         out: dict[str, Any] = {
             "name": self.name,
             "host": f"{self.host}:{self.port}",
+            "outdoor_group": self._cfg.outdoor_group,
             "online": self.online,
             "registered": self.registered,
             "error": self.error,
@@ -289,6 +290,9 @@ def aircon_view(a: Aircon) -> dict:
         "indoor_temp": a.IndoorTemp,
         "outdoor_temp": a.OutdoorTemp,
         "indoor_humidity": a.IndoorHumidity,
+        # per-run energy counter reported by the unit (0.25 kWh steps, resets
+        # at power-on, holds its last value while off); None = not reported
+        "electric": a.Electric,
         "error_code": a.ErrorCode or None,
         "error_text": describe_error_code(a.ErrorCode) if a.ErrorCode else None,
         "compressor_running": bool(a.CompressorRunning),

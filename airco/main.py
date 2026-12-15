@@ -12,8 +12,9 @@ import logging
 
 import uvicorn
 
-from .config import load_config
+from .config import DATA_DIR, load_config
 from .discovery import KnownModules, PassiveWatcher
+from .history import HistoryStore
 from .homekit import HomeKitBridge
 from .manager import AircoManager
 from .web import create_app
@@ -32,7 +33,7 @@ def main() -> None:
 
     known = KnownModules()
     watcher = PassiveWatcher(known)
-    manager = AircoManager(config)
+    manager = AircoManager(config, history=HistoryStore(DATA_DIR / "history.db"))
     homekit = HomeKitBridge(config, manager)
     app = create_app(manager, homekit, known=known)
 

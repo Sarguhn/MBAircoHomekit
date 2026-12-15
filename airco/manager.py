@@ -18,6 +18,7 @@ import aiohttp
 from pywfrac import WfRacError
 
 from .config import Config, UnitConfig, load_identity
+from .history import HistoryStore
 from .unit import AirconUnit
 
 LOGGER = logging.getLogger(__name__)
@@ -26,8 +27,9 @@ COALESCE_SECONDS = 0.4  # debounce window for coalescing rapid changes
 
 
 class AircoManager:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, history: HistoryStore | None = None) -> None:
         self.config = config
+        self.history = history
         self.units: dict[str, AirconUnit] = {}
         self._session: aiohttp.ClientSession | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -37,6 +39,7 @@ class AircoManager:
         self._ws_queues: set[asyncio.Queue] = set()
         self._pending: dict[str, dict[str, Any]] = {}
         self._flush_tasks: dict[str, asyncio.Task] = {}
+        self._history_task: asyncio.Task | None = None
 
     @property
     def session(self) -> aiohttp.ClientSession:
@@ -52,17 +55,24 @@ class AircoManager:
         self._session = aiohttp.ClientSession()
         for ucfg in self.config.units:
             self._add_unit_internal(ucfg)
+        if self.history is not None:
+            self._history_task = asyncio.create_task(self._history_loop())
         LOGGER.info("manager started with %d unit(s)", len(self.units))
 
     async def stop(self) -> None:
         for task in list(self._poll_tasks.values()) + list(self._flush_tasks.values()):
             task.cancel()
+        if self._history_task is not None:
+            self._history_task.cancel()
         await asyncio.gather(
             *list(self._poll_tasks.values()), *list(self._flush_tasks.values()),
+            *( [self._history_task] if self._history_task else [] ),
             return_exceptions=True,
         )
         self._poll_tasks.clear()
         self._flush_tasks.clear()
+        if self.history is not None:
+            self.history.close()
         if self._session is not None:
             await self._session.close()
             self._session = None
@@ -114,6 +124,8 @@ class AircoManager:
         for ucfg in self.config.units:
             if ucfg.name == old_name:
                 ucfg.name = new_name
+        if self.history is not None:
+            self.history.rename_unit(old_name, new_name)
         LOGGER.info("[%s] renamed to [%s]", old_name, new_name)
         self._broadcast()
         return unit
@@ -169,13 +181,33 @@ class AircoManager:
                         unit.error = f"connect failed: {exc}"
                         LOGGER.debug("[%s] connect failed: %s", unit.name, exc)
                 else:
-                    await unit.poll()
+                    prev_ts = unit.updated_at
+                    snap = await unit.poll()
+                    if snap.get("updated_at") != prev_ts:
+                        self._record_history(unit.name, snap)
                 self._broadcast()
             except asyncio.CancelledError:
                 raise
             except Exception:  # pragma: no cover - poll() should not raise
                 LOGGER.exception("[%s] poll loop error", unit.name)
             await asyncio.sleep(self.config.poll_interval)
+
+    # ---------------------------------------------------------------- history
+
+    def _group_map(self) -> dict[str, str]:
+        """unit name -> outdoor_group of the CURRENT config."""
+        return {u.name: u.outdoor_group for u in self.config.units}
+
+    def _record_history(self, unit_name: str, snap: dict) -> None:
+        if self.history is not None:
+            self.history.record(unit_name, snap)
+
+    async def _history_loop(self) -> None:
+        """Periodic rollup + prune; runs once immediately at startup."""
+        assert self.history is not None
+        while True:
+            self.history.maintenance(self._group_map(), self.config.poll_interval)
+            await asyncio.sleep(900)
 
     # ----------------------------------------------------------------- commands
 
@@ -212,7 +244,8 @@ class AircoManager:
             if unit is None:
                 return  # unit removed while a command was in flight
             try:
-                await unit.apply(changes)
+                snap = await unit.apply(changes)
+                self._record_history(unit_name, snap)
             except WfRacError as exc:
                 unit.error = f"command failed: {exc}"
                 LOGGER.warning("[%s] command %s failed: %s", unit_name, changes, exc)

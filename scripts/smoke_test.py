@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 import zlib
 from pathlib import Path
 
@@ -24,13 +25,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import aiohttp  # noqa: E402
 import uvicorn  # noqa: E402
-from pywfrac import WfRacConnectionError  # noqa: E402
+from pywfrac import Aircon, WfRacConnectionError  # noqa: E402
 
 from airco import discovery as discovery_mod  # noqa: E402
-from airco.config import Config, UnitConfig  # noqa: E402
+from airco.config import Config, UnitConfig, load_config  # noqa: E402
 from airco.discovery import KnownModules  # noqa: E402
+from airco.history import HistoryStore  # noqa: E402
 from airco.homekit import HomeKitBridge  # noqa: E402
 from airco.manager import AircoManager  # noqa: E402
+from airco.unit import aircon_view  # noqa: E402
 from airco.web import create_app  # noqa: E402
 
 WEB_PORT = 8899
@@ -38,6 +41,7 @@ HK_PORT = 51999
 FAILURES: list[str] = []
 SMOKE_CONFIG = Path(__file__).parent / "smoke_config.yaml"
 SMOKE_KNOWN = Path(__file__).parent / "smoke_known.json"
+SMOKE_DB = Path(__file__).parent / "smoke_history.db"
 
 # scan fixtures
 KNOWN_MAC = "aabbccddeeff"     # in the registry, answers targeted queries
@@ -82,16 +86,19 @@ async def main() -> None:
         homekit_port=HK_PORT,
         path=SMOKE_CONFIG,
         units=[
-            UnitConfig(name="TestA", host="127.0.0.1"),
-            UnitConfig(name="TestB", host="127.0.0.1"),
+            UnitConfig(name="TestA", host="127.0.0.1", outdoor_group="Outside 1"),
+            UnitConfig(name="TestB", host="127.0.0.1", outdoor_group="Outside 1"),
         ],
     )
     SMOKE_CONFIG.unlink(missing_ok=True)
     SMOKE_KNOWN.unlink(missing_ok=True)
+    for suffix in ("", "-wal", "-shm"):
+        SMOKE_DB.with_name(SMOKE_DB.name + suffix).unlink(missing_ok=True)
     known = KnownModules(path=SMOKE_KNOWN)
     known.add(KNOWN_MAC)
     known.add(OFFLINE_MAC)
-    manager = AircoManager(config)
+    store = HistoryStore(SMOKE_DB)
+    manager = AircoManager(config, history=store)
     homekit = HomeKitBridge(
         config,
         manager,
@@ -160,6 +167,15 @@ async def main() -> None:
     acc.update(snap(mode="auto", mode_raw=0, fan_raw=0, fan="auto", cool_hot_judge=True))
     check("auto+heating judge: current HC = HEAT(1)", acc.char_current_hc.value == 1)
     check("auto: target HC = AUTO(3)", acc.char_target_hc.value == 3)
+
+    print("\nUnit view (energy counter):")
+    a = Aircon()
+    a.Operation = True
+    a.OperationMode = 1
+    a.Electric = 1.5
+    check("aircon_view exposes electric", aircon_view(a).get("electric") == 1.5)
+    a.Electric = None
+    check("electric None when unreported", aircon_view(a).get("electric") is None)
 
     serve_task = asyncio.create_task(server.serve())
     await asyncio.sleep(1.0)  # let uvicorn bind
@@ -237,8 +253,8 @@ async def main() -> None:
         async with session.post(f"{base}/api/units", json={"name": "DupMac", "host": "DUPMACHOST"}) as r:
             check("duplicate module MAC -> 409", r.status == 409)
 
-        async with session.patch(f"{base}/api/units/AddedUnit", json={"name": "RenamedUnit", "indoor_temp_offset": -1.5}) as r:
-            check("PATCH rename+offset -> 200", r.status == 200)
+        async with session.patch(f"{base}/api/units/AddedUnit", json={"name": "RenamedUnit", "indoor_temp_offset": -1.5, "outdoor_group": "TempGroup"}) as r:
+            check("PATCH rename+offset+group -> 200", r.status == 200)
         check("manager re-keyed", "RenamedUnit" in manager.units and "AddedUnit" not in manager.units)
         check("homekit re-keyed", "RenamedUnit" in homekit._accessories and "AddedUnit" not in homekit._accessories)
         acc2 = homekit._accessories.get("RenamedUnit")
@@ -249,6 +265,12 @@ async def main() -> None:
         check("offset applied", manager.units["RenamedUnit"].indoor_temp_offset == -1.5)
         cfg_text = SMOKE_CONFIG.read_text(encoding="utf-8")
         check("config has new name + offset", "RenamedUnit" in cfg_text and "-1.5" in cfg_text)
+        check("group applied in manager", manager.units["RenamedUnit"].config.outdoor_group == "TempGroup")
+        rt = load_config(SMOKE_CONFIG)
+        check("group survives config round-trip", any(u.name == "RenamedUnit" and u.outdoor_group == "TempGroup" for u in rt.units))
+        async with session.patch(f"{base}/api/units/RenamedUnit", json={"outdoor_group": ""}) as r:
+            check("PATCH clear group -> 200", r.status == 200)
+        check("group cleared in config", "TempGroup" not in SMOKE_CONFIG.read_text(encoding="utf-8"))
 
         async with session.delete(f"{base}/api/units/RenamedUnit") as r:
             check("DELETE -> 200", r.status == 200)
@@ -304,6 +326,71 @@ async def main() -> None:
         async with session.delete(f"{base}/api/units/ScanAdd") as r:
             check("cleanup ScanAdd", r.status == 200)
 
+        print("\nStatistics (history store, synthetic samples):")
+        group_of = {"TestA": "Outside 1", "TestB": "Outside 1"}
+        a_el = [0, 0.25, 0.5, 0.75, 1.0, 0, 0.25, 0.5]     # rises, resets (power-on), rises
+        b_el = [0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75]  # rises in parallel with TestA
+
+        def synth_snap(ts, electric):
+            return {"online": True, "updated_at": ts, "aircon": {
+                "operation": True, "mode": "cool", "fan": "auto",
+                "compressor_running": True, "indoor_temp": 22.0,
+                "target_temp": 22.0, "electric": electric,
+            }}
+
+        now = time.time()
+        base_old = int((now - 3 * 3600) // 3600) * 3600
+        base_new = int((now - 3600) // 3600) * 3600
+        for t_base in (base_old, base_new):
+            for i in range(8):
+                ts = t_base + i * 60
+                store.record("TestA", synth_snap(ts, a_el[i]))
+                store.record("TestB", synth_snap(ts, b_el[i]))
+        # parallel rises count once per group -> 7 x 0.25 kWh per set,
+        # two sets -> 3.5 kWh (a naive per-unit sum would give 6.5)
+        s24 = store.stats(None, 24, group_of, 20.0)
+        kwh24 = sum(s24["totals"]["kwh"].values())
+        check("raw stats: dedup energy ~3.5 kWh", abs(kwh24 - 3.5) < 0.01, str(kwh24))
+        check("raw stats: on-time per unit", all(
+            abs(s24["totals"]["on_seconds"][n] - 840) < 1 for n in ("TestA", "TestB")),
+            str(s24["totals"]["on_seconds"]))
+        check("raw stats: runs counted on counter reset",
+              s24["totals"]["runs"].get("TestA") == 2 and s24["totals"]["runs"].get("TestB") == 0,
+              str(s24["totals"]["runs"]))
+        check("raw stats: both units reported energy",
+              set(s24["totals"]["energy_reported"]) == {"TestA", "TestB"})
+        store._set_meta("last_rollup", str(int(base_old / 3600) - 1))
+        n_hours = store.rollup(group_of, 20.0)
+        check("rollup processed hours", n_hours >= 3, str(n_hours))
+        s72 = store.stats(None, 72, group_of, 20.0)
+        kwh72 = sum(s72["totals"]["kwh"].values())
+        check("hourly stats: dedup energy ~3.5 kWh", abs(kwh72 - 3.5) < 0.01, str(kwh72))
+
+        print("\nStatistics (API):")
+        async with session.get(f"{base}/api/stats?range=24h") as r:
+            data = await r.json()
+            check("GET /api/stats 24h -> 200", r.status == 200, str(r.status))
+            check("stats groups include Outside 1",
+                  data.get("groups", {}).get("Outside 1") == ["TestA", "TestB"], str(data.get("groups")))
+            kwh_api = sum(e["kwh"] for e in data.get("energy", []))
+            check("API energy ~3.5 kWh (raw path)", abs(kwh_api - 3.5) < 0.01, str(kwh_api))
+        async with session.get(f"{base}/api/stats?range=7d&units=TestA") as r:
+            data = await r.json()
+            check("stats single unit -> its group only",
+                  data.get("groups") == {"Outside 1": ["TestA"]}, str(data.get("groups")))
+        async with session.get(f"{base}/api/stats?range=banana") as r:
+            check("stats bad range -> 400", r.status == 400)
+        async with session.get(f"{base}/api/stats?range=7d&units=Nope") as r:
+            check("stats unknown unit -> 404", r.status == 404)
+        async with session.get(f"{base}/api/stats?range=7d") as r:
+            data = await r.json()
+            kwh_api7 = sum(e["kwh"] for e in data.get("energy", []))
+            check("API energy ~3.5 kWh (hourly path)", abs(kwh_api7 - 3.5) < 0.01, str(kwh_api7))
+        async with session.get(f"{base}/vendor/chart.umd.min.js") as r:
+            body = await r.text()
+            check("vendor chart.js served",
+                  r.status == 200 and len(body) > 100000 and "javascript" in r.headers.get("Content-Type", ""))
+
     server.should_exit = True
     await serve_task
     await homekit.stop()
@@ -312,6 +399,8 @@ async def main() -> None:
     (Path(__file__).parent / "smoke_homekit.state").unlink(missing_ok=True)
     SMOKE_CONFIG.unlink(missing_ok=True)
     SMOKE_KNOWN.unlink(missing_ok=True)
+    for suffix in ("", "-wal", "-shm"):
+        SMOKE_DB.with_name(SMOKE_DB.name + suffix).unlink(missing_ok=True)
 
     print("\n" + ("ALL CHECKS PASSED" if not FAILURES else f"FAILURES: {FAILURES}"))
     raise SystemExit(1 if FAILURES else 0)
