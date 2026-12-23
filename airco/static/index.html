@@ -1442,7 +1442,8 @@ function chartOpts(stacked, yFmt) {
       tooltip: { backgroundColor: "#1f2833", borderColor: "#2a3441", borderWidth: 1, titleColor: "#e9eef3", bodyColor: "#e9eef3" },
     },
     scales: {
-      x: { stacked, ticks: { color: "#8b98a5", maxRotation: 0, autoSkip: true, font: { size: 10 } } },
+      // vertical labels: dense ranges skip less and stay readable
+      x: { stacked, ticks: { color: "#8b98a5", minRotation: 90, maxRotation: 90, autoSkip: true, font: { size: 10 } } },
       y: { stacked, beginAtZero: true, ticks: { color: "#8b98a5", callback: yFmt, font: { size: 10 } } },
     },
   };
