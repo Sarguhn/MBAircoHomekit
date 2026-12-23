@@ -391,7 +391,7 @@ async def main() -> None:
                 store.record("TestB", synth_snap(ts, b_el[i]))
         # parallel rises count once per group -> 7 x 0.25 kWh per set,
         # two sets -> 3.5 kWh (a naive per-unit sum would give 6.5)
-        s24 = store.stats(None, 24, group_of, 20.0)
+        s24 = store.stats(None, now - 24 * 3600, now, group_of, 20.0)
         kwh24 = sum(s24["totals"]["kwh"].values())
         check("raw stats: dedup energy ~3.5 kWh", abs(kwh24 - 3.5) < 0.01, str(kwh24))
         check("raw stats: on-time per unit", all(
@@ -405,7 +405,7 @@ async def main() -> None:
         store._set_meta("last_rollup", str(int(base_old / 3600) - 1))
         n_hours = store.rollup(group_of, 20.0)
         check("rollup processed hours", n_hours >= 3, str(n_hours))
-        s72 = store.stats(None, 72, group_of, 20.0)
+        s72 = store.stats(None, now - 72 * 3600, now, group_of, 20.0)
         kwh72 = sum(s72["totals"]["kwh"].values())
         check("hourly stats: dedup energy ~3.5 kWh", abs(kwh72 - 3.5) < 0.01, str(kwh72))
 
@@ -433,6 +433,47 @@ async def main() -> None:
             check("API energy ~3.5 kWh (hourly path)", abs(kwh_api7 - 3.5) < 0.01, str(kwh_api7))
             mode_kwh7 = sum(v for e in data.get("energy", []) for v in (e.get("modes") or {}).values())
             check("API energy modes (hourly path)", abs(mode_kwh7 - 3.5) < 0.01, str(mode_kwh7))
+
+        print("\nStatistics (custom ranges & granularity):")
+        h5 = int(now - 5 * 3600)
+        async with session.get(f"{base}/api/stats?range=custom&start={h5}&end={int(now)}") as r:
+            data = await r.json()
+            check("custom range -> 200", r.status == 200, str(r.status))
+            check("custom range: auto bucket = 10 min (5 h span)", data.get("bucket_seconds") == 600)
+            check("custom range: covers requested window",
+                  data["to"] - data["from"] >= 5 * 3600 - 600, str(data["to"] - data["from"]))
+            kwh_custom = sum(e["kwh"] for e in data.get("energy", []))
+            check("custom range: raw path energy ~3.5 kWh", abs(kwh_custom - 3.5) < 0.01, str(kwh_custom))
+        async with session.get(f"{base}/api/stats?range=7d&bucket=604800") as r:
+            data = await r.json()
+            check("manual weekly bucket honoured", data.get("bucket_seconds") == 604800)
+            check("weekly buckets align to Monday",
+                  (data.get("from", 0) - 4 * 86400) % 604800 == 0, str(data.get("from")))
+        async with session.get(f"{base}/api/stats?range=7d&bucket=86400") as r:
+            data = await r.json()
+            check("manual daily bucket honoured", data.get("bucket_seconds") == 86400)
+            kwh_day = sum(e["kwh"] for e in data.get("energy", []))
+            check("daily bucket: hourly path energy ~3.5 kWh", abs(kwh_day - 3.5) < 0.01, str(kwh_day))
+        async with session.get(
+            f"{base}/api/stats?range=custom&start={int(now - 40 * 86400)}&end={int(now)}&bucket=600"
+        ) as r:
+            data = await r.json()
+            check("10-min bucket clamped to 1 h beyond raw retention",
+                  data.get("bucket_seconds") == 3600, str(data.get("bucket_seconds")))
+        async with session.get(
+            f"{base}/api/stats?range=custom&start={int(now - 900 * 86400)}&end={int(now)}"
+        ) as r:
+            data = await r.json()
+            check("start before retention -> clamped_from flag", data.get("clamped_from") is True)
+        async with session.get(f"{base}/api/stats?range=custom") as r:
+            check("custom without dates -> 400", r.status == 400)
+        async with session.get(f"{base}/api/stats?range=custom&start={int(now)}&end={int(now - 3600)}") as r:
+            check("custom start >= end -> 400", r.status == 400)
+        async with session.get(f"{base}/api/stats?range=7d&bucket=abc") as r:
+            check("invalid bucket -> 400", r.status == 400)
+        async with session.get(f"{base}/api/stats?range=7d&bucket=999") as r:
+            check("unknown bucket -> 400", r.status == 400)
+
         async with session.get(f"{base}/vendor/chart.umd.min.js") as r:
             body = await r.text()
             check("vendor chart.js served",
@@ -550,7 +591,7 @@ async def main() -> None:
                     "operation": True, "mode": "cool", "fan": "auto",
                     "compressor_running": True, "indoor_temp": 22.0,
                     "target_temp": 22.0, "electric": el}})
-            fb = bad.stats(["FbUnit"], 1, {"FbUnit": ""}, 20.0)
+            fb = bad.stats(["FbUnit"], t - 3600, t + 3600, {"FbUnit": ""}, 20.0)
             kwh_fb = sum(fb["totals"]["kwh"].values())
             check("fallback store records + queries", abs(kwh_fb - 0.25) < 0.001, str(kwh_fb))
             bad.close()

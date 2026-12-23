@@ -47,6 +47,11 @@ RAW_RETENTION_DAYS = 31      # raw 20 s samples
 HOURLY_RETENTION_DAYS = 800  # ~26 months, covers the 12-month view twice
 MAX_GAP = 150.0              # seconds; longer poll gaps = unknown state
 
+# Chart bucket sizes (seconds). The first four are also the manual granularity
+# choices the UI offers (plus WEEK); AUTO = _bucket_seconds() below.
+BUCKETS = (600, 3600, 10800, 86400, 604800)
+WEEK = 604800
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -413,21 +418,36 @@ class HistoryStore:
     def stats(
         self,
         names: Sequence[str] | None,
-        hours: float,
+        t0: float,
+        t1: float,
         group_of: Mapping[str, str],
         grid: float = 20.0,
+        bucket: int | None = None,
+        align: bool = True,
     ) -> dict:
-        """Aggregated statistics for a range.
+        """Aggregated statistics for an explicit ``[t0, t1]`` epoch-seconds
+        range.
 
-        ``names``: units to include (None = all known); ``hours``: range
-        length; ``group_of``: unit -> outdoor_group mapping (CURRENT config).
-        Ranges up to ~26 h aggregate from raw samples (live, current
-        grouping); longer ranges from the hourly rollups.
+        ``names``: units to include (None = all known); ``t1`` is clamped to
+        now and ``t0`` to the oldest retained rollup (``clamped_from`` in the
+        result says when that happened); ``group_of``: unit -> outdoor_group
+        mapping (CURRENT config); ``bucket``: None = AUTO, or one of
+        BUCKETS; ``align``: floor ``t0`` onto a bucket boundary so the grid
+        stays stable while time advances (presets) — custom ranges keep their
+        exact start and get a partial first bucket instead, so no data
+        outside the requested window sneaks in. Sub-hour buckets aggregate
+        from raw samples (live, current grouping); 1 h and coarser from the
+        hourly rollups.
         """
         now = time.time()
-        bs = _bucket_seconds(hours)
-        t0 = math.floor((now - hours * 3600) / bs) * bs
-        nb = max(1, int(math.ceil((now - t0) / bs)))
+        t1 = min(t1, now)
+        oldest = now - HOURLY_RETENTION_DAYS * 86400
+        clamped_from = t0 < oldest
+        t0 = min(max(t0, oldest), t1)
+        bs = _pick_bucket(t1 - t0, bucket)
+        if align:
+            t0 = _align_start(t0, bs)
+        nb = max(1, int(math.ceil((t1 - t0) / bs)))
         names = list(names) if names else list(group_of)
         groups: dict[str, list[str]] = {}
         for n in names:
@@ -464,7 +484,8 @@ class HistoryStore:
 
         return {
             "from": t0,
-            "to": now,
+            "to": t1,
+            "clamped_from": clamped_from,
             "bucket_seconds": bs,
             "units": names,
             "groups": groups,
@@ -618,7 +639,10 @@ class HistoryStore:
 
 
 def _bucket_seconds(hours: float) -> int:
-    """Chart bucket size for a requested range: 10 min / 1 h / 3 h / 1 d."""
+    """AUTO chart bucket for a range length: 10 min / 1 h / 3 h / 1 d.
+
+    Targets a readable number of bars (roughly 40-360) whatever the range.
+    """
     if hours <= 26:
         return 600
     if hours <= 24 * 10:
@@ -626,3 +650,35 @@ def _bucket_seconds(hours: float) -> int:
     if hours <= 24 * 40:
         return 3 * 3600
     return 24 * 3600
+
+
+def _align_start(t0: float, bs: int) -> float:
+    """Floor a range start onto a bucket boundary, so bucket edges (and the
+    x-axis labels) stay stable while time advances.
+
+    Weekly buckets align to Monday 00:00 UTC instead of the raw epoch grid:
+    epoch day 0 was a Thursday, so a plain floor would start "weeks" on a
+    Thursday. For whole-hour buckets in whole-hour time zones this lands on
+    local midnight; half-hour zones are off by their offset, exactly like the
+    daily buckets already are.
+    """
+    if bs == WEEK:
+        monday = 4 * 86400  # epoch Monday 00:00 UTC (Jan 5 1970)
+        return ((t0 - monday) // WEEK) * WEEK + monday
+    return math.floor(t0 / bs) * bs
+
+
+def _pick_bucket(span: float, requested: int | None) -> int:
+    """Resolution for a [t0, t1] range of ``span`` seconds.
+
+    ``requested`` None = AUTO (_bucket_seconds). A manual pick is clamped to
+    what the data sources can back it with: sub-hour buckets aggregate from
+    the raw samples, which only cover RAW_RETENTION_DAYS — so they need the
+    WHOLE range inside that window (coarser buckets come from the hourly
+    rollups and reach back HOURLY_RETENTION_DAYS).
+    """
+    if requested is None or requested not in BUCKETS:
+        return _bucket_seconds(span / 3600)
+    if requested < 3600 and span > RAW_RETENTION_DAYS * 86400:
+        return 3600
+    return requested

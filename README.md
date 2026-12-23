@@ -156,6 +156,8 @@ everywhere and resets that choice.
       unit counters with multi-split dedup (outdoor-unit groups), runs + kWh/run
 - [x] Electricity pricing (Manage tab) → cost charts, cost chips and
       "since tracking" running-cost on the control cards
+- [x] Statistics range picker: presets + custom date range (calendar picker)
+      and chart-resolution control (Auto / 10 min / 1 h / 3 h / 1 day / 1 week)
 - [x] Container Manager UI-only deployment: prebuilt ghcr.io image via
       GitHub Actions, pull-only project, cloudflared as its own container
 - [ ] Scheduling (weekly timers), MQTT export

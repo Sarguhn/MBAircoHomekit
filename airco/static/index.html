@@ -272,6 +272,15 @@
   }
   #stats-refresh { border: 1px solid var(--line); border-radius: 9px; background: var(--card2); color: var(--text); padding: 7px 13px; font-size: 12.5px; cursor: pointer; }
   #stats-refresh:hover { border-color: var(--accent); }
+  .stats-custom { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; margin: -4px 0 14px; font-size: 12.5px; color: var(--muted); }
+  .stats-custom[hidden] { display: none; }
+  .stats-custom input[type=date] {
+    background: var(--card2); border: 1px solid var(--line); border-radius: 9px;
+    color: var(--text); padding: 7px 10px; font-size: 12.5px; font-family: inherit; color-scheme: dark;
+  }
+  .stats-custom input[type=date]:focus { outline: none; border-color: var(--accent); }
+  .stats-custom .hint.err { color: var(--err); }
+  .stats-summary { color: var(--muted); font-size: 11.5px; margin: -4px 0 12px; }
   .stats-chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
   .sum-chip {
     background: var(--card); border: 1px solid var(--line); border-radius: 11px;
@@ -399,10 +408,27 @@
         <button data-range="7d" class="active">7 d</button>
         <button data-range="30d">30 d</button>
         <button data-range="12mo">12 mo</button>
+        <button data-range="custom">Custom</button>
       </div>
       <select id="stats-unit" aria-label="Unit"></select>
+      <select id="stats-bucket" aria-label="Chart resolution" title="Chart resolution">
+        <option value="auto">Auto</option>
+        <option value="600">10 min</option>
+        <option value="3600">1 h</option>
+        <option value="10800">3 h</option>
+        <option value="86400">1 day</option>
+        <option value="604800">1 week</option>
+      </select>
       <button class="ghost" id="stats-refresh">Refresh</button>
     </div>
+    <div class="stats-custom" id="stats-custom" hidden>
+      <label for="stats-from">From</label>
+      <input type="date" id="stats-from" aria-label="Range start date">
+      <label for="stats-to">to</label>
+      <input type="date" id="stats-to" aria-label="Range end date">
+      <span class="hint" id="stats-custom-hint" role="status"></span>
+    </div>
+    <div class="stats-summary" id="stats-summary" hidden></div>
     <div class="stats-chips" id="stats-chips"></div>
     <div class="stats-status" id="stats-status">loading…</div>
     <div id="stats-charts" style="display:none">
@@ -1264,7 +1290,11 @@ document.getElementById("pricing-save").onclick = async () => {
 // ------------------------------------------------------------- statistics
 const MODE_COLORS = { auto: "#a78bfa", cool: "#38bdf8", heat: "#fb923c", dry: "#2dd4bf", fan: "#8fce9f" };
 const GROUP_COLORS = ["#4da3ff", "#fb923c", "#3ecf8e", "#a78bfa", "#f5a623", "#2dd4bf", "#ff6b6b", "#8fce9f"];
-let statsRange = "7d";
+let statsRange = "7d";          // preset key (24h/7d/30d/12mo) — ignored in custom mode
+let statsMode = "preset";       // "preset" | "custom"
+let statsBucket = "auto";       // "auto" or bucket seconds (must match <option> values)
+let statsFrom = "";             // yyyy-mm-dd, custom mode
+let statsTo = "";               // yyyy-mm-dd, custom mode
 let statsUnit = "all";
 const statsCharts = {};
 if (window.Chart) {
@@ -1283,12 +1313,65 @@ function bucketLabel(t, bs) {
   const d = new Date(t * 1000);
   const p = (n) => String(n).padStart(2, "0");
   if (bs <= 600) return `${p(d.getHours())}:${p(d.getMinutes())}`;
-  return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${p(d.getHours())}h`;
+  if (bs <= 10800) return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${p(d.getHours())}h`;
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)}`; // 1 day / 1 week: bucket-start date
+}
+const BUCKET_NAMES = { 600: "10 min", 3600: "1 h", 10800: "3 h", 86400: "1 day", 604800: "1 week" };
+function bucketName(bs) { return BUCKET_NAMES[bs] || `${Math.round(bs / 60)} min`; }
+function isoDay(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+// Local-day bounds in epoch seconds: "to" is end-of-day inclusive, clamped to
+// now (there is no data in the future).
+function dayStartEpoch(s) {
+  const [y, m, d] = s.split("-").map(Number);
+  return Math.floor(new Date(y, m - 1, d).getTime() / 1000);
+}
+function dayEndEpoch(s) {
+  const [y, m, d] = s.split("-").map(Number);
+  return Math.min(
+    Math.floor(new Date(y, m - 1, d, 23, 59, 59).getTime() / 1000),
+    Math.floor(Date.now() / 1000)
+  );
 }
 function statsParams() {
-  const p = new URLSearchParams({ range: statsRange });
+  const p = new URLSearchParams();
+  if (statsMode === "custom") {
+    p.set("range", "custom");
+    p.set("start", String(dayStartEpoch(statsFrom)));
+    p.set("end", String(dayEndEpoch(statsTo)));
+  } else {
+    p.set("range", statsRange);
+  }
   if (statsUnit !== "all") p.set("units", statsUnit);
+  if (statsBucket !== "auto") p.set("bucket", statsBucket);
   return p.toString();
+}
+function fmtDay(t) {
+  const d = new Date(t * 1000);
+  return `${d.getDate()}.${d.getMonth() + 1}.${String(d.getFullYear()).slice(2)}`;
+}
+function fmtSpan(s) {
+  if (s >= 2 * 86400) return `${Math.round(s / 86400)} days`;
+  if (s >= 2 * 3600) return `${Math.round(s / 3600)} h`;
+  return `${Math.max(1, Math.round(s / 60))} min`;
+}
+// What-am-I-looking-at line: effective range, span, resolution — plus a note
+// when the engine had to coarsen the resolution or clamp the start.
+function renderStatsSummary(data) {
+  const el = document.getElementById("stats-summary");
+  const bs = data.bucket_seconds || 600;
+  const t0 = data.from, t1 = data.to;
+  const range = new Date(t0 * 1000).toDateString() === new Date(t1 * 1000).toDateString()
+    ? fmtDay(t0)
+    : `${fmtDay(t0)} – ${fmtDay(t1)}`;
+  const parts = [range, fmtSpan(t1 - t0), `${bucketName(bs)} buckets`];
+  if (statsBucket !== "auto" && +statsBucket !== bs) {
+    parts.push(`${bucketName(+statsBucket)} needs ≤ 31 d of data — showing ${bucketName(bs)}`);
+  }
+  if (data.clamped_from) parts.push(`history starts ${fmtDay(t0)}`);
+  el.textContent = parts.join(" · ");
+  el.hidden = false;
 }
 function sumChip(label, value) {
   const c = el("div", "sum-chip");
@@ -1320,8 +1403,10 @@ async function loadStats() {
   fillUnitSelect();
   const statusEl = document.getElementById("stats-status");
   const chartsEl = document.getElementById("stats-charts");
+  const summaryEl = document.getElementById("stats-summary");
   statusEl.className = "stats-status";
   chartsEl.style.display = "none";
+  summaryEl.hidden = true;
   if (!window.Chart) {
     statusEl.className = "stats-status error";
     statusEl.textContent = "Chart library failed to load — reload the page.";
@@ -1333,6 +1418,12 @@ async function loadStats() {
   try {
     const data = await api(`/api/stats?${statsParams()}`, "GET");
     renderStats(data);
+    renderStatsSummary(data);
+    if (statsBucket === "auto") {
+      // teach what Auto picked, e.g. "Auto · 1 h"
+      const opt = document.querySelector('#stats-bucket option[value="auto"]');
+      if (opt) opt.textContent = `Auto · ${bucketName(data.bucket_seconds || 600)}`;
+    }
     statusEl.style.display = "none";
     chartsEl.style.display = "";
   } catch (err) {
@@ -1518,12 +1609,59 @@ function renderStats(data) {
 document.getElementById("stats-range").onclick = (ev) => {
   const b = ev.target.closest("button[data-range]");
   if (!b) return;
-  statsRange = b.dataset.range;
   for (const x of document.getElementById("stats-range").querySelectorAll("button")) {
     x.classList.toggle("active", x === b);
   }
+  if (b.dataset.range === "custom") {
+    statsMode = "custom";
+    if (!statsFrom || !statsTo) {
+      // first open: prefill the last 30 days so the user lands on data
+      const t = new Date();
+      statsTo = isoDay(t);
+      statsFrom = isoDay(new Date(t.getFullYear(), t.getMonth(), t.getDate() - 29));
+      document.getElementById("stats-from").value = statsFrom;
+      document.getElementById("stats-to").value = statsTo;
+    }
+    document.getElementById("stats-custom").hidden = false;
+    document.getElementById("stats-custom-hint").textContent = "";
+    document.getElementById("stats-custom-hint").classList.remove("err");
+  } else {
+    statsMode = "preset";
+    statsRange = b.dataset.range;
+    document.getElementById("stats-custom").hidden = true;
+  }
   loadStats();
 };
+// Keep the pickers inside the retained window (~800 d) and out of the future.
+(function initDateBounds() {
+  const t = new Date();
+  const from = document.getElementById("stats-from");
+  const to = document.getElementById("stats-to");
+  const min = isoDay(new Date(t.getFullYear(), t.getMonth(), t.getDate() - 799));
+  from.min = min;
+  to.min = min;
+  to.max = isoDay(t);
+})();
+function customDatesChanged() {
+  statsFrom = document.getElementById("stats-from").value;
+  statsTo = document.getElementById("stats-to").value;
+  const hint = document.getElementById("stats-custom-hint");
+  hint.classList.remove("err");
+  if (!statsFrom || !statsTo) {
+    hint.textContent = "Pick a start and end date.";
+    return;
+  }
+  if (statsFrom > statsTo) { // ISO dates compare chronologically as strings
+    hint.textContent = "Start date must be before end date.";
+    hint.classList.add("err");
+    return;
+  }
+  hint.textContent = "";
+  loadStats();
+}
+document.getElementById("stats-from").onchange = customDatesChanged;
+document.getElementById("stats-to").onchange = customDatesChanged;
+document.getElementById("stats-bucket").onchange = (ev) => { statsBucket = ev.target.value; loadStats(); };
 document.getElementById("stats-unit").onchange = (ev) => { statsUnit = ev.target.value; loadStats(); };
 document.getElementById("stats-refresh").onclick = () => loadStats();
 

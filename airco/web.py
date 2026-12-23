@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -24,6 +25,7 @@ from pywfrac import WfRacError
 from . import discovery
 from .auth import COOKIE_NAME, Auth
 from .config import DATA_DIR, PriceRate, Pricing, UnitConfig, save_config, validate_pricing
+from .history import BUCKETS, HOURLY_RETENTION_DAYS
 from .homekit import HomeKitBridge
 from .manager import AircoManager
 from .unit import probe_host
@@ -167,12 +169,53 @@ def create_app(
         return manager.state()
 
     @app.get("/api/stats")
-    def stats(range: str = "7d", units: str = "") -> dict:
+    def stats(
+        range: str = "7d",
+        units: str = "",
+        start: float | None = None,
+        end: float | None = None,
+        bucket: str = "auto",
+    ) -> dict:
         """Aggregated statistics: activity (on/mode seconds) per unit and
-        energy deduplicated per outdoor-unit group."""
-        hours = STATS_RANGES.get(range.strip().lower())
-        if hours is None:
-            raise HTTPException(status_code=400, detail=f"invalid range {range!r}")
+        energy deduplicated per outdoor-unit group.
+
+        ``range``: a preset key (24h/7d/30d/12mo) or ``custom`` with explicit
+        ``start``/``end`` (epoch seconds, end-of-day inclusive is the client's
+        job). ``bucket``: "auto" (default) or one of BUCKETS — the engine
+        clamps finer-than-raw buckets outside the raw retention window.
+        """
+        now = time.time()
+        bsel = bucket.strip().lower()
+        bucket_val: int | None = None
+        if bsel not in ("", "auto"):
+            try:
+                bucket_val = int(bsel)
+            except ValueError:
+                bucket_val = -1  # not in BUCKETS -> 400 below
+            if bucket_val not in BUCKETS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"invalid bucket {bucket!r} (auto or one of {', '.join(str(b) for b in BUCKETS)})",
+                )
+        if range.strip().lower() == "custom":
+            if start is None or end is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="range=custom needs start and end (epoch seconds)",
+                )
+            t0, t1 = float(start), float(end)
+            if t0 >= t1:
+                raise HTTPException(status_code=400, detail="start must be before end")
+            if t1 < now - HOURLY_RETENTION_DAYS * 86400:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"end is before the retained history (~{HOURLY_RETENTION_DAYS} days)",
+                )
+        else:
+            hours = STATS_RANGES.get(range.strip().lower())
+            if hours is None:
+                raise HTTPException(status_code=400, detail=f"invalid range {range!r}")
+            t0, t1 = now - hours * 3600, now
         if manager.history is None:
             raise HTTPException(status_code=503, detail="statistics history disabled")
         names: list[str] | None = None
@@ -185,7 +228,11 @@ def create_app(
                 )
             names = want
         data = manager.history.stats(
-            names, hours, manager._group_map(), manager.config.poll_interval
+            names, t0, t1, manager._group_map(), manager.config.poll_interval,
+            bucket=bucket_val,
+            # custom ranges keep their exact start (partial first bucket);
+            # presets align the grid so bucket edges stay stable over time
+            align=range.strip().lower() != "custom",
         )
         # cost per energy row from the CURRENT price schedule (applied at
         # query time, so editing a rate retroactively re-prices everything)
