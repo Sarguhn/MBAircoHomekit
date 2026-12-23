@@ -295,7 +295,7 @@ For a site that only needs control inside the home:
   (~1 min down). Container Manager shows no "update available" badge for
   ghcr.io images — that's normal; **Build** is the update button.
 - **Rollback:** Project → **YAML Configurations** → change the image tag to a
-  `sha-...` (or version like `v1.1.0`) tag from an earlier Actions run →
+  `sha-...` (or version like `v1.0.0`) tag from an earlier Actions run →
   save → **Build**.
 - **Logs:** Container Manager → project → container → Log (or Container tab →
   container → Log). `airco-init` exiting with code 0 is normal.
