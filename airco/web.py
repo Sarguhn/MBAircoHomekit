@@ -32,6 +32,29 @@ LOGGER = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
+
+def _save_config_or_409(config) -> None:
+    """save_config, turning write failures into a clear API error.
+
+    Saving writes a temp file IN the config's folder and renames it, so a
+    folder the app user (uid 1000) cannot write breaks every save — on a
+    Synology that happens when the project folder is owned by the share
+    user (see DEPLOY.md troubleshooting). Callers must roll back their
+    in-memory changes when this raises, or scans would claim units are
+    "already configured" that never made it to disk.
+    """
+    try:
+        save_config(config)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "config.yaml could not be written "
+                f"({exc.strerror or exc}) — the app cannot write the project "
+                "folder; see DEPLOY.md (Troubleshooting)"
+            ),
+        ) from exc
+
 VALID_MODES = {"auto", "cool", "heat", "fan", "dry"}
 VALID_FANS = {"auto", "quiet", "low", "medium", "high"}
 
@@ -207,13 +230,18 @@ def create_app(
         if err:
             raise HTTPException(status_code=400, detail=err)
         rates.sort(key=lambda r: r.start)
+        old = (p.currency, p.rates, p.apply_to_history)
         p.currency = currency
         p.rates = rates
         if body.apply_to_history is not None:
             p.apply_to_history = body.apply_to_history
         elif not rates:
             p.apply_to_history = False  # nothing left to extend backwards
-        save_config(manager.config)
+        try:
+            _save_config_or_409(manager.config)
+        except HTTPException:
+            p.currency, p.rates, p.apply_to_history = old  # keep memory = disk
+            raise
         LOGGER.info("pricing updated: %d period(s), currency %s", len(rates), currency)
         return get_pricing()
 
@@ -310,10 +338,16 @@ def create_app(
             mac=str(info.get("mac") or ""),
             outdoor_group=(body.outdoor_group or "").strip(),
         )
+        manager.config.units.append(ucfg)
+        try:
+            _save_config_or_409(manager.config)
+        except HTTPException:
+            # no ghost entry: a failed save must not leave the unit in
+            # memory (scans would then claim it is "already configured")
+            manager.config.units.remove(ucfg)
+            raise
         if known is not None and ucfg.mac:
             known.add(ucfg.mac)
-        manager.config.units.append(ucfg)
-        save_config(manager.config)
         manager.add_unit(ucfg)
         homekit.add_unit(ucfg)
         LOGGER.info("unit %r added at %s:%d", name, host, body.port)
@@ -337,6 +371,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=f"{new_host} is already configured")
 
         host_changed = new_host != ucfg.host or (changes.get("port") is not None and changes["port"] != ucfg.port)
+        old = (ucfg.name, ucfg.host, ucfg.port, ucfg.indoor_temp_offset, ucfg.outdoor_group, ucfg.mac)
         ucfg.name = new_name
         ucfg.host = new_host
         if changes.get("port") is not None:
@@ -352,7 +387,12 @@ def create_app(
         if host_changed:
             ucfg.mac = ""  # different address => identity unknown until re-probed
 
-        save_config(manager.config)
+        try:
+            _save_config_or_409(manager.config)
+        except HTTPException:
+            (ucfg.name, ucfg.host, ucfg.port, ucfg.indoor_temp_offset,
+             ucfg.outdoor_group, ucfg.mac) = old  # keep memory = disk
+            raise
         if group_changed and manager.history is not None:
             # rollups inside the raw window were deduplicated with the old
             # grouping — rebuild them from raw samples with the new one
@@ -372,8 +412,16 @@ def create_app(
     async def delete_unit(name: str) -> dict:
         if name not in manager.units:
             raise HTTPException(status_code=404, detail=f"unknown unit {name!r}")
-        manager.remove_unit(name)  # also drops it from config.units
-        save_config(manager.config)
+        # save first: a failed write must not leave the unit running in
+        # memory while missing from disk (it would come back on restart)
+        ucfg = next(u for u in manager.config.units if u.name == name)
+        manager.config.units.remove(ucfg)
+        try:
+            _save_config_or_409(manager.config)
+        except HTTPException:
+            manager.config.units.append(ucfg)
+            raise
+        manager.remove_unit(name)  # stops tasks (config.units already filtered)
         homekit.remove_unit(name)
         LOGGER.info("unit %r removed", name)
         return {"status": "removed", "unit": name}

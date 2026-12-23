@@ -133,8 +133,9 @@ like everyone else; simplest and safest).
      `web.password` and `time_zone` — or leave it empty and set everything
      up from the web UI afterwards (the app starts in onboarding mode).
 3. **No ownership fixes needed.** A one-shot `airco-init` service in the
-   project re-chowns `./data` *and* `config.yaml` for the app user (uid 1000)
-   automatically on every start.
+   project re-chowns the project folder, `./data` *and* `config.yaml` for
+   the app user (uid 1000) automatically on every start. (Folder ownership
+   matters: saving config writes a temp file inside it.)
 
 > ⚠️ Create `config.yaml` as a **file**, and do it *before* the first Build —
 > if the file is missing when Docker starts, it creates a *folder* of that
@@ -154,8 +155,9 @@ like everyone else; simplest and safest).
        image: busybox:latest
        container_name: airco-init
        user: root
-       command: ["sh", "-c", "chown -R 1000:1000 /data && chmod 755 /data && { chown 1000:1000 /config.yaml 2>/dev/null || true; }"]
+       command: ["sh", "-c", "chown -R 1000:1000 /data && chmod 755 /data && chown 1000:1000 /project && { chown 1000:1000 /config.yaml 2>/dev/null || true; }"]
        volumes:
+         - .:/project
          - ./data:/data
          - ./config.yaml:/config.yaml
 
@@ -313,6 +315,14 @@ For a site that only needs control inside the home:
   (the folder must exist and the share must allow the `docker` group / root
   operations — airco-init runs as root, so this is rare). Current builds
   also degrade gracefully (temp-file statistics) instead of crashing.
+- **Adding/editing a unit (or saving prices) fails with "config.yaml could
+  not be written … Permission denied"** — the app user (uid 1000) can't
+  write the project folder. Saving config writes a temp file *inside* the
+  folder, so folder ownership matters, not just the file's. Fixed in
+  current versions by `airco-init` (it chowns the project folder, `./data`
+  and `config.yaml` on every start). If your project was created before
+  that fix: Container Manager → Project → **YAML Configurations** → paste
+  the current YAML (Part 2.2) → **Action → Build** → **Start**, then retry.
 - **`config.yaml` turned into a folder** — it was missing at first start and
   Docker created a directory (2.1 note). Delete the folder in File Station,
   create the text file, then Build → Start.

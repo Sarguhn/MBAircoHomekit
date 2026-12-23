@@ -294,6 +294,35 @@ async def main() -> None:
         async with session.delete(f"{base}/api/units/Ghost") as r:
             check("DELETE unknown -> 404", r.status == 404)
 
+        # An unwritable config folder (e.g. a Synology project folder the app
+        # user cannot write) must fail cleanly: clear 409, NO ghost left in
+        # memory (a ghost would make scans claim "already configured" for a
+        # unit that never made it to disk), and memory stays = disk.
+        import airco.web as web_mod
+
+        def boom(cfg):
+            raise PermissionError(13, "Permission denied")
+
+        orig_save = web_mod.save_config
+        web_mod.save_config = boom
+        try:
+            async with session.post(f"{base}/api/units", json={"name": "GhostUnit", "host": "127.0.0.9"}) as r:
+                check("unwritable config: add -> 409", r.status == 409)
+                detail = (await r.json()).get("detail", "")
+                check("add error explains config write failure", "could not be written" in detail, detail)
+            check("no ghost unit in config", all(u.name != "GhostUnit" for u in manager.config.units))
+            check("ghost not connected", "GhostUnit" not in manager.units)
+            async with session.put(f"{base}/api/pricing", json={"rates": [{"rate": 0.5, "start": "2020-01-01"}]}) as r:
+                check("unwritable config: pricing -> 409", r.status == 409)
+            async with session.get(f"{base}/api/pricing") as r:
+                prices = (await r.json()).get("rates", [])
+                check("pricing rolled back in memory", prices == [])
+            async with session.patch(f"{base}/api/units/TestA", json={"indoor_temp_offset": 3.5}) as r:
+                check("unwritable config: patch -> 409", r.status == 409)
+            check("patch rolled back in memory", manager.units["TestA"].config.indoor_temp_offset == 0)
+        finally:
+            web_mod.save_config = orig_save
+
         print("\nScan (fake mDNS + fake prober):")
         orig_resolve_many, orig_scan = discovery_mod.resolve_many, discovery_mod.scan
 

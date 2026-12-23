@@ -24,20 +24,23 @@
 #      files). The app also starts fine without it (onboarding mode), but
 #      units/PIN/password then need setting up from the UI.
 #   2. no manual chown needed: the one-shot airco-init service below fixes
-#      ownership of ./data AND config.yaml for the app user (uid 1000).
+#      ownership of the project folder, ./data AND config.yaml for the app
+#      user (uid 1000).
 
 services:
   # One-shot root helper: the app runs as uid 1000 (see Dockerfile), but the
-  # host ./data folder is often root-owned (File Station/SMB copies, or
-  # auto-created by Docker when missing). Without this, the container
-  # crash-loops with "unable to open database file". Runs once, then exits.
-  # The config.yaml chown is best-effort (the file may not exist yet).
+  # host project folder is usually owned by the share user (File Station /
+  # SMB copies), not by uid 1000. Without this the container crash-loops
+  # ("unable to open database file") and config saves fail ("Permission
+  # denied: config.yaml.tmp" — saving writes a temp file IN the folder).
+  # Runs once before the app, then exits.
   airco-init:
     image: busybox:latest
     container_name: airco-init
     user: root
-    command: ["sh", "-c", "chown -R 1000:1000 /data && chmod 755 /data && { chown 1000:1000 /config.yaml 2>/dev/null || true; }"]
+    command: ["sh", "-c", "chown -R 1000:1000 /data && chmod 755 /data && chown 1000:1000 /project && { chown 1000:1000 /config.yaml 2>/dev/null || true; }"]
     volumes:
+      - .:/project
       - ./data:/data
       - ./config.yaml:/config.yaml
 
