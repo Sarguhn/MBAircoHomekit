@@ -154,22 +154,55 @@ _HEADER = """\
 """
 
 
+def _config_backup_path(path: Path) -> Path:
+    """Crash-recovery copy of a config file.
+
+    Kept in the ``data/`` folder *next to* the config, not beside it: on a
+    Synology the project folder is often not writable by the app user, while
+    ``data/`` always is (airco-init chowns it). ``config.yaml`` sits next to
+    ``data/`` in every layout (repo root, /app in the container), so
+    ``path.parent / "data"`` is the one writable spot that survives rebuilds.
+    """
+    return Path(path).parent / "data" / "config.yaml.bak"
+
+
+def _read_config_yaml(path: Path) -> tuple[dict, bool]:
+    """Parse a config file into a dict; return ``(raw, ok)``.
+
+    ``ok`` is False when the file is missing-ish (unreadable, not YAML, or
+    not a mapping) — callers decide whether that is fatal or recoverable.
+    """
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        LOGGER.warning("config %s unreadable (%s)", path, exc)
+        return {}, False
+    if not isinstance(raw, dict):
+        LOGGER.warning("config %s is not a mapping", path)
+        return {}, False
+    return raw, True
+
+
 def load_config(path: Path | None = None) -> Config:
+    is_default = path is None
     path = Path(path) if path else ROOT_DIR / "config.yaml"
     raw: dict = {}
     if path.exists():
-        try:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError) as exc:
-            # Unreadable or corrupt (e.g. a directory got mounted at the
-            # config path by accident): start with defaults instead of
-            # crash-looping. Saving units from the UI may still fail until
-            # the file is fixed — the warning says which path.
-            LOGGER.warning("config %s unreadable (%s) — starting with defaults", path, exc)
-            raw = {}
-        if not isinstance(raw, dict):
-            LOGGER.warning("config %s is not a mapping — starting with defaults", path)
-            raw = {}
+        raw, ok = _read_config_yaml(path)
+        if not ok and is_default:
+            # The live config is unreadable/corrupt (e.g. a crash left it
+            # half-written). Recover from the backup copy in data/ instead of
+            # dropping to onboarding defaults and losing every unit.
+            backup = _config_backup_path(path)
+            if backup.exists():
+                braw, bok = _read_config_yaml(backup)
+                if bok:
+                    LOGGER.warning(
+                        "config %s unreadable — recovered from backup %s", path, backup
+                    )
+                    raw = braw
+        elif not ok:
+            LOGGER.warning("starting with defaults — fix %s", path)
     home = raw.get("home") or {}
     web = raw.get("web") or {}
     homekit = raw.get("homekit") or {}
@@ -265,9 +298,42 @@ def save_config(config: Config, path: Path | None = None) -> None:
             lines.append(f'      start: "{r.start}"\n')
             if r.end:
                 lines.append(f'      end: "{r.end}"\n')
-    tmp = path.with_suffix(".yaml.tmp")
-    tmp.write_text("".join(lines), encoding="utf-8")
-    tmp.replace(path)
+    text = "".join(lines)
+    # Write IN PLACE — the old temp-file + rename approach cannot work in
+    # Docker: config.yaml is a single-file bind mount, and Linux refuses to
+    # rename over a mount point (EBUSY); creating the temp file also needs
+    # write access to the project folder, which the app user often lacks
+    # (File Station owns it). Writing the file itself needs neither — only
+    # the file must be writable (airco-init chowns it on every start).
+    #
+    # Crash safety for the (now non-atomic) write: keep a copy of the current
+    # contents in data/ first, then verify the result parses and restore on
+    # failure. load_config() falls back to that copy if a crash ever leaves
+    # the config half-written.
+    old_text: str | None = None
+    if path.exists():
+        try:
+            old_text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            LOGGER.warning("could not read %s for backup: %s", path, exc)
+    if old_text is not None:
+        backup = _config_backup_path(path)
+        try:
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            backup.write_text(old_text, encoding="utf-8")
+        except OSError as exc:
+            LOGGER.warning("could not write config backup %s: %s", backup, exc)
+    path.write_text(text, encoding="utf-8")
+    try:
+        yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        LOGGER.error("config %s failed validation after save: %s", path, exc)
+        if old_text is not None:
+            try:
+                path.write_text(old_text, encoding="utf-8")
+            except OSError:
+                pass
+        raise
 
 
 def load_identity() -> tuple[str, str]:

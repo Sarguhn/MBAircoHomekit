@@ -36,12 +36,11 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 def _save_config_or_409(config) -> None:
     """save_config, turning write failures into a clear API error.
 
-    Saving writes a temp file IN the config's folder and renames it, so a
-    folder the app user (uid 1000) cannot write breaks every save — on a
-    Synology that happens when the project folder is owned by the share
-    user (see DEPLOY.md troubleshooting). Callers must roll back their
-    in-memory changes when this raises, or scans would claim units are
-    "already configured" that never made it to disk.
+    Saving writes config.yaml in place, so it needs the FILE to be writable
+    by the app user (uid 1000) — airco-init chowns it on every start. A
+    failure here means that didn't happen (see DEPLOY.md troubleshooting).
+    Callers must roll back their in-memory changes when this raises, or
+    scans would claim units are "already configured" that never reached disk.
     """
     try:
         save_config(config)
@@ -50,8 +49,8 @@ def _save_config_or_409(config) -> None:
             status_code=409,
             detail=(
                 "config.yaml could not be written "
-                f"({exc.strerror or exc}) — the app cannot write the project "
-                "folder; see DEPLOY.md (Troubleshooting)"
+                f"({exc.strerror or exc}) — the app cannot write the config "
+                "file; see DEPLOY.md (Troubleshooting)"
             ),
         ) from exc
 
@@ -239,7 +238,7 @@ def create_app(
             p.apply_to_history = False  # nothing left to extend backwards
         try:
             _save_config_or_409(manager.config)
-        except HTTPException:
+        except Exception:
             p.currency, p.rates, p.apply_to_history = old  # keep memory = disk
             raise
         LOGGER.info("pricing updated: %d period(s), currency %s", len(rates), currency)
@@ -341,7 +340,7 @@ def create_app(
         manager.config.units.append(ucfg)
         try:
             _save_config_or_409(manager.config)
-        except HTTPException:
+        except Exception:
             # no ghost entry: a failed save must not leave the unit in
             # memory (scans would then claim it is "already configured")
             manager.config.units.remove(ucfg)
@@ -389,7 +388,7 @@ def create_app(
 
         try:
             _save_config_or_409(manager.config)
-        except HTTPException:
+        except Exception:
             (ucfg.name, ucfg.host, ucfg.port, ucfg.indoor_temp_offset,
              ucfg.outdoor_group, ucfg.mac) = old  # keep memory = disk
             raise
@@ -418,7 +417,7 @@ def create_app(
         manager.config.units.remove(ucfg)
         try:
             _save_config_or_409(manager.config)
-        except HTTPException:
+        except Exception:
             manager.config.units.append(ucfg)
             raise
         manager.remove_unit(name)  # stops tasks (config.units already filtered)

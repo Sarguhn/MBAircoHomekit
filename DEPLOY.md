@@ -134,8 +134,9 @@ like everyone else; simplest and safest).
      up from the web UI afterwards (the app starts in onboarding mode).
 3. **No ownership fixes needed.** A one-shot `airco-init` service in the
    project re-chowns the project folder, `./data` *and* `config.yaml` for
-   the app user (uid 1000) automatically on every start. (Folder ownership
-   matters: saving config writes a temp file inside it.)
+   the app user (uid 1000) automatically on every start. Saving config from
+   the web UI rewrites `config.yaml` in place, so the *file* must be
+   writable by the app — which `airco-init` guarantees.
 
 > ⚠️ Create `config.yaml` as a **file**, and do it *before* the first Build —
 > if the file is missing when Docker starts, it creates a *folder* of that
@@ -317,12 +318,15 @@ For a site that only needs control inside the home:
   also degrade gracefully (temp-file statistics) instead of crashing.
 - **Adding/editing a unit (or saving prices) fails with "config.yaml could
   not be written … Permission denied"** — the app user (uid 1000) can't
-  write the project folder. Saving config writes a temp file *inside* the
-  folder, so folder ownership matters, not just the file's. Fixed in
-  current versions by `airco-init` (it chowns the project folder, `./data`
-  and `config.yaml` on every start). If your project was created before
-  that fix: Container Manager → Project → **YAML Configurations** → paste
-  the current YAML (Part 2.2) → **Action → Build** → **Start**, then retry.
+  write `config.yaml` itself (saving rewrites the file in place). `airco-init`
+  chowns `config.yaml` (and the folder, `./data`) on every start, so this
+  means the init didn't run or the file was replaced afterwards. Check the
+  `airco-init` container shows *exited (0)*, then rebuild (Project → **Action
+  → Build** → **Start**). If it persists, over SSH once:
+  `sudo chown 1000:1000 /volume1/docker/airco/config.yaml`.
+  (Older builds wrote a temp file *inside* the project folder and renamed it —
+  that can't work with Docker's single-file mount; current builds write in
+  place and keep a crash-recovery copy in `data/config.yaml.bak`.)
 - **`config.yaml` turned into a folder** — it was missing at first start and
   Docker created a directory (2.1 note). Delete the folder in File Station,
   create the text file, then Build → Start.

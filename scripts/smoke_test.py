@@ -508,6 +508,36 @@ async def main() -> None:
             cd = await r.json()
             check("costs unpriced when no prices set", cd.get("priced") is False and cd.get("groups") == {})
 
+        print("\nConfig save durability (in-place write + backup):")
+        # Saving must NOT use temp-file+rename: config.yaml is a single-file
+        # bind mount on the NAS (rename over it = EBUSY) and its folder may be
+        # unwritable for the app user. In-place write + a backup in data/ +
+        # parse-verification is the crash-safe replacement.
+        import tempfile
+        import airco.config as cfg_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cfg_file = tdp / "config.yaml"
+            cfg_file.write_text("home:\n  name: OldName\n  pin: '11111111'\n", encoding="utf-8")
+            test_cfg = Config(home_name="NewName", pin="22222222", path=cfg_file)
+            cfg_mod.save_config(test_cfg)
+            check("in-place save: no temp file left", not (tdp / "config.yaml.tmp").exists())
+            check("in-place save: contents updated", "NewName" in cfg_file.read_text(encoding="utf-8"))
+            bak = cfg_mod._config_backup_path(cfg_file)
+            check("backup holds previous contents", bak.exists() and "OldName" in bak.read_text(encoding="utf-8"))
+            check("saved config re-parses", cfg_mod.load_config(cfg_file).home_name == "NewName")
+            # a crash-corrupted LIVE config must recover from the backup
+            orig_root = cfg_mod.ROOT_DIR
+            try:
+                cfg_mod.ROOT_DIR = tdp
+                cfg_file.write_text(": : : broken [[[\n", encoding="utf-8")
+                recovered = cfg_mod.load_config()  # default path = tdp/config.yaml
+                check("corrupt live config recovers from backup",
+                      recovered.home_name == "OldName", recovered.home_name)
+            finally:
+                cfg_mod.ROOT_DIR = orig_root
+
         print("\nHistory fallback (unwritable path):")
         blocker = Path(__file__).parent / "smoke_blocker_file"
         blocker.write_text("x", encoding="utf-8")
@@ -539,6 +569,14 @@ async def main() -> None:
     SMOKE_KNOWN.unlink(missing_ok=True)
     for suffix in ("", "-wal", "-shm"):
         SMOKE_DB.with_name(SMOKE_DB.name + suffix).unlink(missing_ok=True)
+    # config backups land in <config dir>/data/ — for SMOKE_CONFIG that is
+    # scripts/data/; remove it so the test leaves no trace
+    smoke_data = Path(__file__).parent / "data"
+    (smoke_data / "config.yaml.bak").unlink(missing_ok=True)
+    try:
+        smoke_data.rmdir()
+    except OSError:
+        pass
 
     print("\n" + ("ALL CHECKS PASSED" if not FAILURES else f"FAILURES: {FAILURES}"))
     raise SystemExit(1 if FAILURES else 0)

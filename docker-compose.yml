@@ -32,8 +32,8 @@ services:
   # host project folder is usually owned by the share user (File Station /
   # SMB copies), not by uid 1000. Without this the container crash-loops
   # ("unable to open database file") and config saves fail ("Permission
-  # denied: config.yaml.tmp" — saving writes a temp file IN the folder).
-  # Runs once before the app, then exits.
+  # denied" writing config.yaml, which the UI rewrites in place). Chowns the
+  # folder, ./data and config.yaml. Runs once before the app, then exits.
   airco-init:
     image: busybox:latest
     container_name: airco-init
