@@ -334,6 +334,82 @@ class HistoryStore:
             self._set_meta("last_rollup", str(max(0, cutoff - 1)))
             self._db.commit()
 
+    def has_history(self) -> bool:
+        """True when any energy-relevant data is stored (used to decide
+        whether re-pricing old data is a meaningful question)."""
+        with self._lock:
+            try:
+                if self._db.execute("SELECT 1 FROM hourly_group LIMIT 1").fetchone():
+                    return True
+                return self._db.execute("SELECT 1 FROM samples LIMIT 1").fetchone() is not None
+            except sqlite3.Error:
+                return False
+
+    def cost_totals(
+        self,
+        group_of: Mapping[str, str],
+        grid: float = 20.0,
+        rate_fn=None,
+    ) -> dict[str, dict[str, float]]:
+        """Total energy AND cost per outdoor-unit group over ALL retained
+        history, deduplicated exactly like ``stats()``: hourly rollups before
+        the raw window, epoch-aligned cell-MAX dedup for the raw tail.
+
+        ``rate_fn(ts) -> float | None`` prices each increment; None marks an
+        unpriced period (counts toward ``kwh`` but not ``cost``/``priced_kwh``).
+        Returns {group: {"kwh", "cost", "priced_kwh"}}.
+        """
+        cutoff_h = int((time.time() - RAW_RETENTION_DAYS * 86400) // 3600)
+        out: dict[str, dict[str, float]] = {}
+
+        def entry(g: str) -> dict[str, float]:
+            return out.setdefault(g, {"kwh": 0.0, "cost": 0.0, "priced_kwh": 0.0})
+
+        with self._lock:
+            # rolled-up hours before the raw window (no overlap with the tail)
+            for hour, grp, e in self._db.execute(
+                "SELECT hour, grp, energy FROM hourly_group WHERE hour < ?", (cutoff_h,)
+            ):
+                e = e or 0.0
+                ent = entry(grp)
+                ent["kwh"] += e
+                r = rate_fn(hour * 3600) if rate_fn else None
+                if r is not None:
+                    ent["cost"] += e * r
+                    ent["priced_kwh"] += e
+            # raw tail: consecutive-sample deltas, per-group MAX per cell
+            per_unit: dict[str, list] = {}
+            for unit, ts, el in self._db.execute(
+                "SELECT unit, ts, electric FROM samples WHERE ts >= ? ORDER BY unit, ts",
+                (cutoff_h * 3600,),
+            ):
+                per_unit.setdefault(unit, []).append((ts, el))
+            cells: dict[int, dict[str, float]] = {}
+            for unit, pairs in per_unit.items():
+                grp = (group_of.get(unit) or "").strip() or unit
+                for i in range(len(pairs) - 1):
+                    ts1, el1 = pairs[i]
+                    ts2, el2 = pairs[i + 1]
+                    dt = ts2 - ts1
+                    if dt <= 0 or dt > MAX_GAP or el1 is None or el2 is None:
+                        continue
+                    d = el2 - el1
+                    if d > 0:
+                        cell = int(ts1 // grid)
+                        cur = cells.setdefault(cell, {})
+                        if d > cur.get(grp, 0.0):
+                            cur[grp] = d
+            for cell, grps in cells.items():
+                ts = cell * grid
+                r = rate_fn(ts) if rate_fn else None
+                for grp, d in grps.items():
+                    ent = entry(grp)
+                    ent["kwh"] += d
+                    if r is not None:
+                        ent["cost"] += d * r
+                        ent["priced_kwh"] += d
+        return out
+
     def stats(
         self,
         names: Sequence[str] | None,

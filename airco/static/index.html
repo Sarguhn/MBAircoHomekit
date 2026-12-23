@@ -289,6 +289,35 @@
   .chart-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 0 14px; }
   .stats-note { color: var(--muted); font-size: 11px; line-height: 1.5; margin-top: 10px; }
 
+  /* ------------------------------------------------------------ pricing */
+  .price-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+  .price-row input[type=number] { width: 96px; }
+  .price-row input[type=date] {
+    background: var(--card2); border: 1px solid var(--line); border-radius: 9px;
+    color: var(--text); padding: 8px 10px; font-size: 13px; font-family: inherit;
+    color-scheme: dark;
+  }
+  .price-row input[type=date]:focus { outline: none; border-color: var(--accent); }
+  .price-current { font-size: 11px; color: var(--ok); padding-bottom: 9px; }
+
+  /* --------------------------------------------------------------- modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(5,8,12,.66); z-index: 50;
+    display: flex; align-items: center; justify-content: center; padding: 18px;
+  }
+  .modal-backdrop[hidden] { display: none; }
+  .modal {
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 20px; max-width: 430px; width: 100%;
+    box-shadow: 0 24px 60px -20px rgba(0,0,0,.8);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .modal h3 { margin: 0; font-size: 15.5px; }
+  .modal p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.5; }
+  .modal label { display: flex; gap: 9px; align-items: flex-start; font-size: 13px; cursor: pointer; }
+  .modal label input { margin-top: 2px; accent-color: var(--accent); }
+  .modal .row { justify-content: flex-end; }
+
   @media (max-width: 430px) {
     main { padding: 14px 12px 32px; }
     .grid { grid-template-columns: 1fr; gap: 14px; }
@@ -336,6 +365,18 @@
     </section>
 
     <section class="manage-section">
+      <h2>Electricity pricing</h2>
+      <div class="hint" style="margin-bottom:12px">The price you pay per kWh. Each period has a start date; leave the end date empty for your current contract. Periods must not overlap. Costs in the Statistics tab and on the control cards are calculated from these rates and your units' measured energy — changing a rate re-prices the whole history.</div>
+      <div class="manage-list" id="pricing-list"></div>
+      <div class="row" style="margin-top:12px">
+        <div class="field"><span>Currency symbol</span><input type="text" id="pricing-currency" maxlength="4" style="width:80px"></div>
+        <button class="ghost" id="pricing-add">+ Add period</button>
+        <button class="primary" id="pricing-save">Save prices</button>
+        <span id="pricing-msg"></span>
+      </div>
+    </section>
+
+    <section class="manage-section">
       <h2>Add a device</h2>
       <div class="row" style="margin-bottom:12px">
         <div class="field"><span>Name (shown in Home app)</span><input type="text" id="add-name" placeholder="Living room"></div>
@@ -371,9 +412,21 @@
       </div>
       <div class="chart-card"><h3>Activity — hours on, by mode</h3><div class="chart-wrap"><canvas id="chart-activity"></canvas></div></div>
       <div class="chart-card"><h3>Energy — kWh per outdoor unit</h3><div class="chart-wrap"><canvas id="chart-energy"></canvas></div><div class="stats-note" id="stats-note"></div></div>
+      <div class="chart-card" id="chart-costs-card" style="display:none"><h3 id="chart-costs-title">Costs</h3><div class="chart-wrap"><canvas id="chart-costs"></canvas></div><div class="stats-note" id="stats-costs-note"></div></div>
     </div>
   </div>
 </main>
+<div class="modal-backdrop" id="pricing-modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="pricing-modal-title">
+    <h3 id="pricing-modal-title">First electricity price</h3>
+    <p id="pricing-modal-text"></p>
+    <label><input type="checkbox" id="pricing-modal-history" checked> Apply this price to all past data as well</label>
+    <div class="row">
+      <button class="ghost" id="pricing-modal-cancel">Cancel</button>
+      <button class="primary" id="pricing-modal-ok">Save</button>
+    </div>
+  </div>
+</div>
 <script src="/vendor/chart.umd.min.js"></script>
 <script>
 "use strict";
@@ -418,6 +471,7 @@ const ICONS = {
   vud:    `<svg ${SWGI}><path d="M12 3v18"/><path d="M8.5 6.5L12 3l3.5 3.5"/><path d="M8.5 17.5L12 21l3.5-3.5"/></svg>`,
   vlr:    `<svg ${SWGI}><path d="M3 12h18"/><path d="M6.5 8.5L3 12l3.5 3.5"/><path d="M17.5 8.5L21 12l-3.5 3.5"/></svg>`,
   zap:    `<svg ${SWGI}><path d="M13 2L4.5 13.5H11L9.5 22L19 10.5H12.5L13 2z"/></svg>`,
+  coin:   `<svg ${SWGI}><circle cx="12" cy="12" r="9"/><path d="M15.8 8.6a4.6 4.6 0 1 0 0 6.8"/><path d="M6.5 10.6h6M6.5 13.4h6"/></svg>`,
 };
 function icon(name, cls) {
   const svg = ICONS[name] || "";
@@ -452,7 +506,7 @@ function showTab(which) {
     btn.setAttribute("aria-selected", String(active));
     document.getElementById(viewId).style.display = active ? "" : "none";
   }
-  if (which === "manage") renderManage(true);
+  if (which === "manage") { renderManage(true); loadPricing(); }
   if (which === "stats") loadStats();
 }
 for (const [btnId, , name] of TABS) {
@@ -607,6 +661,7 @@ function cardSig(u, raw) {
     a.swing_vertical, a.swing_horizontal, a.swing_horizontal_supported,
     a.setpoint_range, hasPending(u.name), a.electric, u.outdoor_group || "",
     !!openVanes[u.name + ":v"], !!openVanes[u.name + ":h"],
+    costFor(u.name, u.outdoor_group),
   ]);
 }
 
@@ -837,6 +892,12 @@ function cardEl(u, raw) {
   stats.appendChild(statChip(ICONS.home, "Outdoor", a.outdoor_temp != null ? a.outdoor_temp.toFixed(1) + " °C" : "—"));
   if (a.indoor_humidity != null) stats.appendChild(statChip(ICONS.drop, "Humidity", a.indoor_humidity + " %"));
   if (a.electric != null) stats.appendChild(statChip(ICONS.zap, "Since power-on", Number(a.electric).toFixed(2) + " kWh"));
+  const totalCost = costFor(u.name, u.outdoor_group);
+  if (totalCost != null) {
+    const cChip = statChip(ICONS.coin, "Since tracking", "≈ " + money(costsData.currency, totalCost));
+    cChip.title = "Total running cost since history tracking started: measured energy × your electricity price (set in the Manage tab)";
+    stats.appendChild(cChip);
+  }
   if (a.compressor_running) {
     const s = el("span", "stat");
     s.innerHTML = `<span class="pulse"></span><b>Compressor running</b>`;
@@ -860,6 +921,25 @@ async function api(path, method, body) {
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.detail || r.statusText);
   return data;
+}
+
+// ------------------------------------------------------- electricity costs
+let costsData = { priced: false, currency: "€", groups: {} };
+function money(cur, v) {
+  if (v > 0 && v < 0.005) return "< " + cur + "0.01"; // under one cent
+  return cur + Number(v).toFixed(2);
+}
+function groupKey(name, group) {
+  return ((group || "").trim()) || name; // server-side group label logic
+}
+function costFor(name, group) {
+  if (!costsData.priced) return null;
+  const v = costsData.groups[groupKey(name, group)];
+  return v ? v.cost : null;
+}
+async function loadCosts() {
+  try { costsData = await api("/api/costs", "GET"); } catch { return; }
+  scheduleRender(); // card chips depend on costs
 }
 let manageSig = null;
 let manageDirty = false;
@@ -1042,6 +1122,145 @@ function renderScan() {
   });
 }
 
+// ----------------------------------------------------- electricity pricing
+let pricingData = { currency: "€", apply_to_history: false, rates: [], has_history: false };
+
+function pricingMsg(text, ok) {
+  const m = document.getElementById("pricing-msg");
+  m.textContent = text || "";
+  m.className = ok ? "ok-msg" : "error";
+}
+async function loadPricing() {
+  try { pricingData = await api("/api/pricing", "GET"); } catch { return; }
+  renderPricing();
+}
+function priceRow(r) {
+  const item = el("div", "manage-item price-row");
+
+  const rateField = el("div", "field");
+  rateField.appendChild(el("span", null, "Price per kWh"));
+  const rateInput = el("input");
+  rateInput.type = "number"; rateInput.className = "rate";
+  rateInput.step = "0.01"; rateInput.min = "0"; rateInput.max = "100";
+  rateInput.value = r.rate;
+  rateField.appendChild(rateInput);
+
+  const startField = el("div", "field");
+  startField.appendChild(el("span", null, "From"));
+  const startInput = el("input");
+  startInput.type = "date"; startInput.className = "start";
+  startInput.value = r.start || "";
+  startField.appendChild(startInput);
+
+  const endField = el("div", "field");
+  endField.appendChild(el("span", null, "To"));
+  const endInput = el("input");
+  endInput.type = "date"; endInput.className = "end";
+  endInput.value = r.end || "";
+  endField.appendChild(endInput);
+
+  const cur = el("span", "price-current");
+  cur.textContent = r.end ? "" : "current";
+  endInput.addEventListener("input", () => { cur.textContent = endInput.value ? "" : "current"; });
+
+  const del = el("button", "danger");
+  del.type = "button";
+  del.textContent = "Remove";
+  del.onclick = () => item.remove();
+
+  item.append(rateField, startField, endField, cur, del);
+  return item;
+}
+function renderPricing() {
+  const list = document.getElementById("pricing-list");
+  list.textContent = "";
+  document.getElementById("pricing-currency").value = pricingData.currency || "€";
+  pricingMsg("", true);
+  if (!pricingData.rates.length) {
+    const empty = el("div", "empty");
+    empty.textContent = "No prices set — cost graphs and cost chips stay hidden until you add one.";
+    list.appendChild(empty);
+    return;
+  }
+  for (const r of pricingData.rates) list.appendChild(priceRow(r));
+}
+document.getElementById("pricing-add").onclick = () => {
+  const list = document.getElementById("pricing-list");
+  const empty = list.querySelector(".empty");
+  if (empty) empty.remove();
+  // sensible defaults: after the last period's end, else today
+  const rows = [...list.querySelectorAll(".price-row")];
+  let start = "";
+  const lastEnd = rows.length ? rows[rows.length - 1].querySelector("input.end").value : "";
+  if (lastEnd) start = lastEnd;
+  else if (rows.length) start = rows[rows.length - 1].querySelector("input.start").value;
+  list.appendChild(priceRow({ rate: "", start, end: "" }));
+  pricingMsg("", true);
+};
+function collectPriceRows() {
+  const rates = [];
+  for (const row of document.getElementById("pricing-list").querySelectorAll(".price-row")) {
+    const rate = parseFloat(row.querySelector("input.rate").value);
+    const start = row.querySelector("input.start").value;
+    const end = row.querySelector("input.end").value || null;
+    if (!Number.isFinite(rate) || rate <= 0 || !start) {
+      pricingMsg("Every period needs a price and a start date.", false);
+      return null;
+    }
+    rates.push({ rate, start, end });
+  }
+  return rates;
+}
+function askFirstPrice(rateStr) {
+  // promise: true/false = apply to past data, null = user cancelled
+  return new Promise((resolve) => {
+    document.getElementById("pricing-modal-text").textContent =
+      `This is your first electricity price (${rateStr} per kWh). ` +
+      "Your statistics already contain energy data from earlier periods. " +
+      "Apply this price to all past data as well?";
+    document.getElementById("pricing-modal-history").checked = true;
+    const modal = document.getElementById("pricing-modal");
+    modal.hidden = false;
+    const done = (val) => {
+      modal.hidden = true;
+      document.getElementById("pricing-modal-ok").onclick = null;
+      document.getElementById("pricing-modal-cancel").onclick = null;
+      resolve(val);
+    };
+    document.getElementById("pricing-modal-ok").onclick = () =>
+      done(document.getElementById("pricing-modal-history").checked);
+    document.getElementById("pricing-modal-cancel").onclick = () => done(null);
+  });
+}
+document.getElementById("pricing-save").onclick = async () => {
+  const rates = collectPriceRows();
+  if (rates === null) return;
+  const currency = document.getElementById("pricing-currency").value.trim() || "€";
+  let applyHistory = null; // null = server keeps its current value
+  if (!pricingData.rates.length && rates.length && pricingData.has_history) {
+    const rateStr = money(currency, Math.min(...rates.map((r) => r.rate)));
+    const choice = await askFirstPrice(rateStr);
+    if (choice === null) return; // cancelled
+    applyHistory = choice;
+  }
+  const btn = document.getElementById("pricing-save");
+  btn.disabled = true;
+  const body = { currency, rates };
+  if (applyHistory !== null) body.apply_to_history = applyHistory;
+  try {
+    pricingData = await api("/api/pricing", "PUT", body);
+    renderPricing();
+    pricingMsg("Prices saved.", true); // after renderPricing: it resets the message
+    loadCosts(); // refresh the control-card chips
+    const statsView = document.getElementById("view-stats");
+    if (statsView && statsView.style.display !== "none") loadStats();
+  } catch (err) {
+    pricingMsg(err.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
 // ------------------------------------------------------------- statistics
 const MODE_COLORS = { auto: "#a78bfa", cool: "#38bdf8", heat: "#fb923c", dry: "#2dd4bf", fan: "#8fce9f" };
 const GROUP_COLORS = ["#4da3ff", "#fb923c", "#3ecf8e", "#a78bfa", "#f5a623", "#2dd4bf", "#ff6b6b", "#8fce9f"];
@@ -1192,6 +1411,44 @@ function renderStats(data) {
   eOpts.plugins.tooltip.callbacks = { label: (c) => `${c.dataset.label}: ${Number(c.parsed.y).toFixed(2)} kWh` };
   mkChart("chart-energy", { type: "bar", data: { labels, datasets: ds }, options: eOpts });
 
+  // costs — measured kWh × the price active at each bucket (Manage tab)
+  const priced = !!(data.pricing && data.pricing.priced);
+  const cur = (data.pricing && data.pricing.currency) || "€";
+  const costsCard = document.getElementById("chart-costs-card");
+  if (priced) {
+    costsCard.style.display = "";
+    document.getElementById("chart-costs-title").textContent = `Costs — ${cur} per outdoor unit`;
+    const cTotals = {};
+    for (const g of groups) cTotals[g] = tsList.map(() => 0);
+    for (const row of data.energy || []) {
+      const i = idx.get(row.t);
+      if (i !== undefined && row.group in cTotals && row.cost != null) cTotals[row.group][i] += row.cost;
+    }
+    const cds = groups.map((g, gi) => ({
+      type: "bar", label: g, data: cTotals[g].map((v) => +v.toFixed(2)),
+      backgroundColor: GROUP_COLORS[gi % GROUP_COLORS.length], borderRadius: 2, yAxisID: "y",
+    }));
+    let runC = 0;
+    const cumC = tsList.map((_, i) => {
+      runC += groups.reduce((s, g) => s + cTotals[g][i], 0);
+      return +runC.toFixed(2);
+    });
+    cds.push({ type: "line", label: "Cumulative", data: cumC, borderColor: "#e9eef3", borderWidth: 1.5, pointRadius: 0, tension: 0.25, yAxisID: "y1" });
+    const cOpts = chartOpts(true, (v) => cur + Number(v).toFixed(0));
+    cOpts.scales.y1 = {
+      position: "right", beginAtZero: true, grid: { drawOnChartArea: false },
+      ticks: { color: "#8b98a5", callback: (v) => cur + Number(v).toFixed(0), font: { size: 10 } },
+    };
+    cOpts.plugins.tooltip.callbacks = { label: (c) => `${c.dataset.label}: ${cur}${Number(c.parsed.y).toFixed(2)}` };
+    mkChart("chart-costs", { type: "bar", data: { labels, datasets: cds }, options: cOpts });
+    document.getElementById("stats-costs-note").textContent =
+      "Costs = measured energy × the price active at that time (Manage tab → Electricity pricing)." +
+      " Standing charges and fixed contract fees are not part of the measured data.";
+  } else {
+    costsCard.style.display = "none";
+    if (statsCharts["chart-costs"]) { statsCharts["chart-costs"].destroy(); delete statsCharts["chart-costs"]; }
+  }
+
   const modeSum = {};
   for (const row of data.activity || []) {
     for (const [m, s] of Object.entries(row.modes || {})) modeSum[m] = (modeSum[m] || 0) + s;
@@ -1243,6 +1500,10 @@ function renderStats(data) {
     const gReported = members.some((u) => reported.includes(u));
     const kwh = (t.kwh || {})[g] || 0;
     chips.appendChild(sumChip(`Energy · ${g}`, gReported ? kwh.toFixed(1) + " kWh" : "not reported"));
+    if (priced && gReported) {
+      const cost = (t.cost || {})[g];
+      chips.appendChild(sumChip(`Cost · ${g}`, cost != null ? money(cur, cost) : "—"));
+    }
     const gRuns = members.reduce((s, u) => s + ((t.runs || {})[u] || 0), 0);
     if (gReported && gRuns > 0) {
       const avg = (t.avg_kwh_per_run || {})[g];
@@ -1276,6 +1537,8 @@ fetch("/api/homekit").then(r => r.json()).then(hk => {
   pairedEl.className = hk.paired ? "ok-line" : "hint";
 });
 wsConnect();
+loadCosts();
+setInterval(loadCosts, 10 * 60 * 1000); // cost chips stay roughly current
 </script>
 </body>
 </html>

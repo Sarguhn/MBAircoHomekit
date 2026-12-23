@@ -23,7 +23,7 @@ from pywfrac import WfRacError
 
 from . import discovery
 from .auth import COOKIE_NAME, Auth
-from .config import DATA_DIR, UnitConfig, save_config
+from .config import DATA_DIR, PriceRate, Pricing, UnitConfig, save_config, validate_pricing
 from .homekit import HomeKitBridge
 from .manager import AircoManager
 from .unit import probe_host
@@ -66,6 +66,18 @@ class UnitUpdate(BaseModel):
     port: int | None = None
     indoor_temp_offset: float | None = None
     outdoor_group: str | None = None  # "" clears the group link
+
+
+class PriceRateBody(BaseModel):
+    rate: float
+    start: str
+    end: str | None = None  # None/"" = current price
+
+
+class PricingBody(BaseModel):
+    currency: str | None = None
+    apply_to_history: bool | None = None  # omit = keep current value
+    rates: list[PriceRateBody] = []
 
 
 STATS_RANGES = {"24h": 24.0, "7d": 24 * 7.0, "30d": 24 * 30.0, "12mo": 24 * 365.0}
@@ -150,9 +162,78 @@ def create_app(
                     status_code=404, detail=f"unknown unit(s): {', '.join(unknown)}"
                 )
             names = want
-        return manager.history.stats(
+        data = manager.history.stats(
             names, hours, manager._group_map(), manager.config.poll_interval
         )
+        # cost per energy row from the CURRENT price schedule (applied at
+        # query time, so editing a rate retroactively re-prices everything)
+        pricing = manager.config.pricing
+        priced = bool(pricing.rates)
+        for row in data.get("energy", []):
+            r = pricing.rate_at(row["t"]) if priced else None
+            row["cost"] = round(row["kwh"] * r, 4) if r is not None else None
+        cost_totals: dict[str, float] = {}
+        for row in data.get("energy", []):
+            if row.get("cost") is not None:
+                cost_totals[row["group"]] = round(
+                    cost_totals.get(row["group"], 0.0) + row["cost"], 4
+                )
+        data["totals"]["cost"] = cost_totals
+        data["pricing"] = {"priced": priced, "currency": pricing.currency}
+        return data
+
+    @app.get("/api/pricing")
+    def get_pricing() -> dict:
+        p = manager.config.pricing
+        return {
+            "currency": p.currency,
+            "apply_to_history": p.apply_to_history,
+            "rates": [{"rate": r.rate, "start": r.start, "end": r.end} for r in p.rates],
+            "has_history": manager.history.has_history() if manager.history else False,
+        }
+
+    @app.put("/api/pricing")
+    def put_pricing(body: PricingBody) -> dict:
+        p = manager.config.pricing
+        currency = (body.currency if body.currency is not None else p.currency).strip() or "€"
+        if len(currency) > 4:
+            raise HTTPException(status_code=400, detail="currency symbol must be at most 4 characters")
+        rates = [
+            PriceRate(rate=float(b.rate), start=(b.start or "").strip(),
+                      end=(b.end or "").strip() or None)
+            for b in body.rates
+        ]
+        err = validate_pricing(rates)
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+        rates.sort(key=lambda r: r.start)
+        p.currency = currency
+        p.rates = rates
+        if body.apply_to_history is not None:
+            p.apply_to_history = body.apply_to_history
+        elif not rates:
+            p.apply_to_history = False  # nothing left to extend backwards
+        save_config(manager.config)
+        LOGGER.info("pricing updated: %d period(s), currency %s", len(rates), currency)
+        return get_pricing()
+
+    @app.get("/api/costs")
+    def costs() -> dict:
+        """Total cost per outdoor-unit group over all stored history, at the
+        current price schedule. Drives the control-card cost chips."""
+        p = manager.config.pricing
+        priced = bool(p.rates)
+        result: dict = {"priced": priced, "currency": p.currency, "groups": {}}
+        if priced and manager.history is not None:
+            totals = manager.history.cost_totals(
+                manager._group_map(), manager.config.poll_interval, p.rate_at
+            )
+            result["groups"] = {
+                g: {"kwh": round(v["kwh"], 1), "cost": round(v["cost"], 2),
+                    "priced_kwh": round(v["priced_kwh"], 1)}
+                for g, v in totals.items()
+            }
+        return result
 
     # ------------------------------------------------------------- commands
 

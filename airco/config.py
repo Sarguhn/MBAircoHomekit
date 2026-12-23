@@ -28,6 +28,84 @@ class UnitConfig:
 
 
 @dataclasses.dataclass
+class PriceRate:
+    """One electricity-price period: ``rate`` per kWh, ``start`` (YYYY-MM-DD,
+    inclusive) up to ``end`` (exclusive; None = current price)."""
+
+    rate: float
+    start: str
+    end: str | None = None
+
+
+@dataclasses.dataclass
+class Pricing:
+    """Electricity price schedule. Rates are applied at QUERY time, never
+    stored in history.db — editing a rate retroactively re-prices all past
+    statistics. ``apply_to_history`` extends the earliest rate backwards
+    over periods before its start date (the user's choice from the first-
+    price modal in the Manage tab)."""
+
+    currency: str = "€"
+    apply_to_history: bool = False
+    rates: list[PriceRate] = dataclasses.field(default_factory=list)
+
+    def rate_at(self, ts: float) -> float | None:
+        """Price per kWh active at unix time ``ts`` (local date), or None."""
+        if not self.rates:
+            return None
+        import datetime as _dt
+
+        day = _dt.datetime.fromtimestamp(ts).date()
+        for r in self.rates:  # kept sorted by start date
+            s = _dt.date.fromisoformat(r.start)
+            if s > day:
+                continue
+            if r.end is None or day < _dt.date.fromisoformat(r.end):
+                return r.rate
+        if self.apply_to_history:
+            return self.rates[0].rate
+        return None
+
+
+def validate_pricing(rates: list[PriceRate]) -> str | None:
+    """Human-readable error for an invalid schedule, or None when valid."""
+    import datetime as _dt
+    import math
+
+    if not rates:
+        return None
+    parsed: list[tuple] = []
+    for i, r in enumerate(rates):
+        if not math.isfinite(r.rate) or not (0 < r.rate <= 100):
+            return f"price #{i + 1}: rate must be between 0 and 100"
+        try:
+            s = _dt.date.fromisoformat(r.start)
+        except (ValueError, TypeError):
+            return f"price #{i + 1}: invalid start date {r.start!r} (use YYYY-MM-DD)"
+        e = None
+        if r.end:
+            try:
+                e = _dt.date.fromisoformat(r.end)
+            except (ValueError, TypeError):
+                return f"price #{i + 1}: invalid end date {r.end!r} (use YYYY-MM-DD)"
+            if e <= s:
+                return f"price #{i + 1}: end date must be after the start date"
+        parsed.append((s, e, r))
+    parsed.sort(key=lambda x: x[0])
+    for idx, (_s, e, _r) in enumerate(parsed):
+        if e is None and idx != len(parsed) - 1:
+            return "only the latest price may have no end date (the current price)"
+    for i in range(1, len(parsed)):
+        prev_end = parsed[i - 1][1]
+        if prev_end is not None and parsed[i][0] < prev_end:
+            return (
+                f"price periods overlap — {prev_end.isoformat()} is already covered "
+                "by the previous price (set its end date first)"
+            )
+    return None
+
+
+@dataclasses.dataclass
 class Config:
     home_name: str = "Airco"
     pin: str = "12345678"
@@ -38,6 +116,7 @@ class Config:
     homekit_port: int = 51827
     web_password: str = ""  # web UI login; empty = no login. Env override: AIRCO_PASSWORD
     units: list[UnitConfig] = dataclasses.field(default_factory=list)
+    pricing: Pricing = dataclasses.field(default_factory=Pricing)
     path: Path = ROOT_DIR / "config.yaml"
 
     @property
@@ -64,6 +143,11 @@ _HEADER = """\
 #   outdoor_group: free-text label of the outdoor unit this indoor unit shares
 #         (multi-split). Units with the same label get their energy statistics
 #         deduplicated. Empty = solo system. Set in the Manage tab.
+#
+# pricing: optional electricity price schedule (set in the Manage tab).
+#   Each period: rate per kWh, start date (inclusive), end date (exclusive,
+#   absent = current price). Costs are computed from these rates at view
+#   time, so changing a rate re-prices the whole statistics history.
 """
 
 
@@ -89,6 +173,25 @@ def load_config(path: Path | None = None) -> Config:
                 outdoor_group=str(u.get("outdoor_group") or ""),
             )
         )
+    praw = raw.get("pricing") or {}
+    rates = []
+    for r in praw.get("rates") or []:
+        try:
+            rates.append(
+                PriceRate(
+                    rate=float(r.get("rate") or 0),
+                    start=str(r.get("start") or ""),
+                    end=(str(r["end"]) if r.get("end") else None),
+                )
+            )
+        except (TypeError, ValueError):
+            continue  # ignore malformed entries rather than refusing to boot
+    rates.sort(key=lambda r: r.start)
+    pricing = Pricing(
+        currency=str(praw.get("currency") or "€"),
+        apply_to_history=bool(praw.get("apply_to_history")),
+        rates=rates,
+    )
     return Config(
         home_name=str(home.get("name") or "Airco"),
         pin=str(home.get("pin") or "12345678"),
@@ -99,6 +202,7 @@ def load_config(path: Path | None = None) -> Config:
         homekit_port=int(homekit.get("port") or 51827),
         web_password=str(web.get("password") or ""),
         units=units,
+        pricing=pricing,
         path=path,
     )
 
@@ -135,6 +239,18 @@ def save_config(config: Config, path: Path | None = None) -> None:
             lines.append(f'    outdoor_group: "{u.outdoor_group}"\n')
         if u.mac:
             lines.append(f'    mac: "{u.mac}"\n')
+    p = config.pricing
+    if p.rates:
+        lines.append("\npricing:\n")
+        lines.append(f'  currency: "{p.currency}"\n')
+        if p.apply_to_history:
+            lines.append("  apply_to_history: true\n")
+        lines.append("  rates:\n")
+        for r in p.rates:
+            lines.append(f'    - rate: {r.rate:g}\n')
+            lines.append(f'      start: "{r.start}"\n')
+            if r.end:
+                lines.append(f'      end: "{r.end}"\n')
     tmp = path.with_suffix(".yaml.tmp")
     tmp.write_text("".join(lines), encoding="utf-8")
     tmp.replace(path)

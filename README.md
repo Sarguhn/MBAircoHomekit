@@ -93,9 +93,29 @@ login sessions to memory) instead of crash-looping.
 | `units[].indoor_temp_offset` | degrees added to indoor temp in HomeKit (sensor reads ~1–3 °C high when off; use e.g. `-2`) |
 | `units[].mac` | module MAC, filled in automatically when adding via the UI (used to reject duplicates) |
 | `units[].outdoor_group` | free-text label of the outdoor unit this indoor unit shares (multi-split). Same label = energy statistics are counted once (set it in the Manage tab) |
+| `pricing` | electricity price schedule (Manage tab → Electricity pricing): `currency`, `apply_to_history`, and `rates` — each `{rate, start, end?}`, `end` absent = current price. Periods must not overlap |
 
 Units are managed from the **Manage** tab (add with probe / rename / edit /
 remove); the table above is what the UI writes back to `config.yaml`.
+
+## Pricing & costs
+
+The **Manage tab → Electricity pricing** section holds your price schedule:
+one or more `{price per kWh, start date, end date}` periods — the current
+contract has no end date, periods may not overlap (validated on save). The
+Statistics tab then shows a **Costs chart** (bars per outdoor unit +
+cumulative line) and per-group cost chips, and every control card shows
+**"Since tracking ≈ €X"** — total running cost since history tracking began.
+
+Costs are always computed as *measured energy × the rate active at that
+time*, at view time — so signing a new contract and editing a rate
+retroactively re-prices the entire history. Standing charges and fixed
+contract fees are not part of the measured data and not included.
+
+When you set your **first** price, a dialog asks whether to apply it to all
+past data as well (stored as `pricing.apply_to_history`); otherwise energy
+from before the first start date stays unpriced. Deleting all prices hides
+everywhere and resets that choice.
 
 ## What lives where
 
@@ -129,6 +149,8 @@ remove); the table above is what the UI writes back to `config.yaml`.
 - [x] Web UI login (password + session cookie), randomized HomeKit PIN
 - [x] Statistics tab: activity over time, mode breakdown, measured energy from
       unit counters with multi-split dedup (outdoor-unit groups), runs + kWh/run
+- [x] Electricity pricing (Manage tab) → cost charts, cost chips and
+      "since tracking" running-cost on the control cards
 - [ ] Scheduling (weekly timers), MQTT export
 - [ ] Polish: expired-session browsers should redirect to /login instead of
       retrying the WebSocket forever; CSV export of statistics

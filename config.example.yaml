@@ -34,3 +34,21 @@ homekit:
   port: 51827
 
 units: []
+
+# pricing: optional electricity price schedule — costs in the Statistics tab
+# and on the control cards are calculated from these rates and the units'
+# measured energy. Easiest to set in the web UI (Manage tab → Electricity
+# pricing); this block is what the UI writes. Rates apply at view time, so
+# changing a rate re-prices the whole history.
+#   rates: oldest → newest; `end` absent = current price; periods must not
+#          overlap. apply_to_history: also price periods before the first
+#          start date with the earliest rate (the first-price modal asks).
+# pricing:
+#   currency: "€"
+#   apply_to_history: false
+#   rates:
+#     - rate: 0.30
+#       start: "2026-01-01"
+#       end: "2026-07-01"
+#     - rate: 0.34
+#       start: "2026-07-01"

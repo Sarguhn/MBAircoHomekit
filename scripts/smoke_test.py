@@ -395,6 +395,76 @@ async def main() -> None:
             check("vendor chart.js served",
                   r.status == 200 and len(body) > 100000 and "javascript" in r.headers.get("Content-Type", ""))
 
+        print("\nPricing & costs:")
+        from datetime import date, timedelta
+
+        async with session.get(f"{base}/api/pricing") as r:
+            pr = await r.json()
+            check("GET /api/pricing -> 200, empty schedule", r.status == 200 and pr["rates"] == [], str(pr))
+            check("pricing reports has_history", pr.get("has_history") is True)
+        today = date.today().isoformat()
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        async with session.put(f"{base}/api/pricing", json={"rates": [
+                {"rate": 0.3, "start": "2026-01-01", "end": "2026-06-01"},
+                {"rate": 0.4, "start": "2026-05-01"}]}) as r:
+            check("overlapping periods -> 400", r.status == 400)
+        async with session.put(f"{base}/api/pricing", json={"rates": [
+                {"rate": 0.4, "start": "not-a-date"}]}) as r:
+            check("invalid start date -> 400", r.status == 400)
+        async with session.put(f"{base}/api/pricing", json={"rates": [
+                {"rate": 0, "start": today}]}) as r:
+            check("zero rate -> 400", r.status == 400)
+        async with session.put(f"{base}/api/pricing", json={"rates": [
+                {"rate": 0.4, "start": "2026-05-01", "end": "2026-05-01"}]}) as r:
+            check("end not after start -> 400", r.status == 400)
+        async with session.put(f"{base}/api/pricing", json={"currency": "€", "rates": [
+                {"rate": 0.4, "start": "2020-01-01"}]}) as r:
+            pr = await r.json()
+            check("valid schedule saved", r.status == 200 and len(pr["rates"]) == 1, str(pr))
+        async with session.get(f"{base}/api/stats?range=24h") as r:
+            data = await r.json()
+            cost_sum = sum(e["cost"] for e in data.get("energy", []) if e.get("cost") is not None)
+            check("stats rows carry cost (3.5 kWh x 0.40 = 1.40)", abs(cost_sum - 1.4) < 0.01, str(cost_sum))
+            check("stats totals.cost", abs(data["totals"]["cost"].get("Outside 1", 0) - 1.4) < 0.01,
+                  str(data["totals"]["cost"]))
+            check("stats pricing flag", data.get("pricing", {}).get("priced") is True)
+        # a price starting in the future must NOT price earlier data ...
+        async with session.put(f"{base}/api/pricing", json={"apply_to_history": False, "rates": [
+                {"rate": 0.4, "start": tomorrow}]}) as r:
+            check("future-only schedule saved", r.status == 200)
+        async with session.get(f"{base}/api/stats?range=24h") as r:
+            data = await r.json()
+            check("no cost before first start (apply_to_history off)",
+                  all(e.get("cost") is None for e in data.get("energy", [])) and not data["totals"]["cost"],
+                  str(data["totals"]["cost"]))
+        # ... unless the user opted in via the first-price modal choice
+        async with session.put(f"{base}/api/pricing", json={"apply_to_history": True, "rates": [
+                {"rate": 0.4, "start": tomorrow}]}) as r:
+            check("apply_to_history flip saved", r.status == 200)
+        async with session.get(f"{base}/api/stats?range=24h") as r:
+            data = await r.json()
+            cost_sum2 = sum(e["cost"] for e in data.get("energy", []) if e.get("cost") is not None)
+            check("apply_to_history prices past data", abs(cost_sum2 - 1.4) < 0.01, str(cost_sum2))
+        async with session.get(f"{base}/api/costs") as r:
+            cd = await r.json()
+            g = cd.get("groups", {}).get("Outside 1", {})
+            check("costs: priced + group total (3.5 kWh x 0.40)",
+                  cd.get("priced") is True and abs(g.get("cost", 0) - 1.4) < 0.01 and abs(g.get("kwh", 0) - 3.5) < 0.01,
+                  str(cd))
+        # config round-trip: the schedule must survive save_config/load_config
+        reloaded = load_config(SMOKE_CONFIG)
+        check("pricing survives config round-trip",
+              len(reloaded.pricing.rates) == 1 and reloaded.pricing.rates[0].rate == 0.4
+              and reloaded.pricing.rates[0].start == tomorrow and reloaded.pricing.apply_to_history,
+              str(reloaded.pricing))
+        async with session.put(f"{base}/api/pricing", json={"rates": []}) as r:
+            pr = await r.json()
+            check("clearing prices resets apply_to_history",
+                  r.status == 200 and pr["rates"] == [] and pr["apply_to_history"] is False)
+        async with session.get(f"{base}/api/costs") as r:
+            cd = await r.json()
+            check("costs unpriced when no prices set", cd.get("priced") is False and cd.get("groups") == {})
+
         print("\nHistory fallback (unwritable path):")
         blocker = Path(__file__).parent / "smoke_blocker_file"
         blocker.write_text("x", encoding="utf-8")
