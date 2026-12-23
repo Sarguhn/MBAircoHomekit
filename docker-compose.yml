@@ -1,42 +1,49 @@
-# Airco controller + Cloudflare Tunnel — one compose project for Synology
-# Container Manager ("Project" → choose "compose" → upload these files).
+# Airco controller — Synology Container Manager "Project" (UI-only, no CLI).
 #
-# TWO VARIANTS FROM THIS ONE FILE:
-#   - LAN-only:  plain start (`docker compose up -d` / Container Manager)
-#                runs just the `airco` service — no Cloudflare needed.
-#   - Remote:    put `COMPOSE_PROFILES=remote` + your tunnel token in .env
-#                and the `cloudflared` service starts alongside it.
+# The image is PREBUILT on GitHub (.github/workflows/image.yml builds every
+# push to main and publishes ghcr.io/sarguhn/mbaircohomekit). The NAS only
+# pulls — it never builds, so no source code needs to live on the NAS:
 #
-# BOTH network services use host networking ON PURPOSE:
-#   - airco needs LAN multicast for HomeKit mDNS advertising, WF-RAC module
-#     discovery/announcements and the passive known-module listener.
-#   - cloudflared then reaches the app at http://127.0.0.1:8090 (its own
-#     loopback = the NAS host), and the Cloudflare dashboard's public
-#     hostname is configured with that same URL.
+#   Update:  Container Manager -> Project -> Action -> Build  (pulls the new
+#            image, recreates the containers), then Action -> Start.
+#   Rollback: pin a sha-<...> tag in Project -> YAML Configurations, Build.
 #
-# Before first start:
-#   1. cp config.example.yaml config.yaml and edit it (see DEPLOY.md)
-#   2. create .env from .env.example (tunnel token, COMPOSE_PROFILES)
-#   3. let the app user (uid 1000) write your files:
-#        sudo chown 1000:1000 config.yaml
-#      ./data is re-chowned automatically by the one-shot airco-init service.
+# Host networking ON PURPOSE: airco needs LAN multicast for HomeKit mDNS
+# advertising, WF-RAC module discovery/announcements and the passive
+# known-module listener.
+#
+# Remote access is NOT part of this file anymore: create a separate container
+# in Container Manager -> Container -> Create (exact values in DEPLOY.md):
+#   image cloudflare/cloudflared:latest, host network,
+#   command: tunnel --no-autoupdate run --token <your tunnel token>
+# LAN-only installs simply don't create it.
+#
+# Before the first Build:
+#   1. put a config.yaml in this folder (see DEPLOY.md — copy the old one or
+#      edit a copy of config.example.yaml; File Station can create/edit text
+#      files). The app also starts fine without it (onboarding mode), but
+#      units/PIN/password then need setting up from the UI.
+#   2. no manual chown needed: the one-shot airco-init service below fixes
+#      ownership of ./data AND config.yaml for the app user (uid 1000).
 
 services:
   # One-shot root helper: the app runs as uid 1000 (see Dockerfile), but the
   # host ./data folder is often root-owned (File Station/SMB copies, or
   # auto-created by Docker when missing). Without this, the container
   # crash-loops with "unable to open database file". Runs once, then exits.
+  # The config.yaml chown is best-effort (the file may not exist yet).
   airco-init:
     image: busybox:latest
     container_name: airco-init
     user: root
-    command: ["sh", "-c", "chown -R 1000:1000 /data && chmod 755 /data"]
+    command: ["sh", "-c", "chown -R 1000:1000 /data && chmod 755 /data && { chown 1000:1000 /config.yaml 2>/dev/null || true; }"]
     volumes:
       - ./data:/data
-    restart: "no"
+      - ./config.yaml:/config.yaml
 
   airco:
-    build: .
+    image: ghcr.io/sarguhn/mbaircohomekit:latest
+    pull_policy: always  # Action -> Build re-pulls this tag every time
     container_name: airco
     network_mode: host
     restart: unless-stopped
@@ -52,13 +59,3 @@ services:
       - ./config.yaml:/app/config.yaml
       # identity.json (operator ids), homekit.state (pairing), known_macs.json
       - ./data:/app/data
-
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: airco-cloudflared
-    profiles: ["remote"]
-    command: tunnel run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
-    network_mode: host
-    restart: unless-stopped
-    depends_on:
-      - airco

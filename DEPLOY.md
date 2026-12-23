@@ -1,7 +1,8 @@
 # Deploying Airco on Synology with remote access (Cloudflare Tunnel)
 
 This guide takes the aircon controller from your workstation to your Synology NAS
-and makes it reachable securely from anywhere.
+and makes it reachable securely from anywhere. **Everything on the NAS runs
+through the Container Manager UI — no command line, no SSH.**
 
 ## How it works
 
@@ -12,8 +13,8 @@ iPhone (anywhere)
 Cloudflare edge ── TLS + Cloudflare Access (one-time PIN sent to your email)
    │  outbound-only tunnel (no open ports on your router)
    ▼
-Synology  ┌─ cloudflared container ──► http://127.0.0.1:8090
-          └─ airco container ──► LAN ──► 3× WF-RAC WiFi modules (port 51443)
+Synology  ┌─ cloudflared container (optional) ──► http://127.0.0.1:8090
+          └─ airco container ──► LAN ──► WF-RAC WiFi modules (port 51443)
 ```
 
 - **Remote control** goes through the web UI, protected by Cloudflare Access.
@@ -24,37 +25,70 @@ Synology  ┌─ cloudflared container ──► http://127.0.0.1:8090
 - Nothing listens on your router: the tunnel is an outbound connection from the
   NAS, so there is no port forwarding and no attack surface.
 
-## Two variants, one codebase
+## One codebase, UI-only deployment
 
-The compose file supports both deployments; the difference is one `.env` line:
+The Docker image is **built on GitHub**, not on the NAS: every push to `main`
+runs `.github/workflows/image.yml`, which publishes
+`ghcr.io/sarguhn/mbaircohomekit:latest` (multi-arch: x86_64 + ARMv8, so any
+Synology model works). The NAS only ever **pulls** that image — the project
+folder holds just `config.yaml` and `data/`, no source code.
 
-- **LAN-only** (no remote access): start normally → only the `airco` container
-  runs. See *LAN-only variant* below.
-- **Remote** (this guide's full flow): `COMPOSE_PROFILES=remote` in `.env` →
-  the `cloudflared` container starts too and Parts 1 & 3 apply.
+Two pieces, both managed in Container Manager:
 
-Code updates propagate to every deployment the same way: `git pull` in the
-project folder, then rebuild (Container Manager → Project → Build, or
-`sudo docker compose up -d --build`). `config.yaml` and `data/` are volumes —
-never touched by updates, never committed to git.
+- **Project `airco`** — a paste-in compose file (Part 2.2) that runs the
+  `airco-init` + `airco` services. This is the app itself; LAN-only and remote
+  installs are identical here.
+- **Container `airco-cloudflared`** *(remote installs only)* — one extra
+  container created in the Container wizard (Part 2.4). LAN-only installs
+  simply skip it.
 
-## Prerequisites (all already in place)
+**Update flow after any code change** (workstation → NAS):
 
-- Synology DSM current, Container Manager installed
+1. Push to `main` from the workstation (as always).
+2. Watch the build: your repo → **Actions** tab → "Build & publish image"
+   (~3–5 min the first time, faster afterwards).
+3. On the NAS: Container Manager → **Project** → `airco` → **Action → Build**
+   (pulls the new image, recreates the containers), then **Action → Start**.
+   The app is down for about a minute.
+
+That's the whole update. No `git pull`, no file copying, no SSH.
+
+`config.yaml` and `data/` are per-site volumes — never touched by updates,
+never committed to git.
+
+## Prerequisites
+
+- Synology DSM 7.2+, Container Manager installed
 - Your DNS zone is on Cloudflare and you have a Cloudflare account (free tier
-  is sufficient: Access supports up to 50 users)
-- The aircon controller project (this folder) with your 3 units configured
+  is sufficient: Access supports up to 50 users) — *remote installs only*
+- The aircon controller repo on GitHub (public — it is)
+
+---
+
+## Part 0 — One-time GitHub setup (2 minutes)
+
+The first push to `main` after this guide was written already triggered the
+image build. Make the image downloadable without a login:
+
+1. Open your repo on GitHub → **Packages** in the right sidebar →
+   `mbaircohomekit` (if it's not there: your avatar → **Your packages**).
+2. **Package settings** → **Change visibility** → **Public** → confirm.
+
+Until this is done, the NAS pull fails with `not found` / `manifest unknown`.
+It's a one-time click; later builds stay public.
 
 ---
 
 ## Part 1 — Cloudflare (about 10 minutes, all in the dashboard)
 
+*Skip this part for a LAN-only install (see the variant section at the bottom).*
+
 ### 1.1 Create the tunnel
 
 1. Open [one.dash.cloudflare.com](https://one.dash.cloudflare.com) → **Networks → Tunnels**.
 2. **Create a tunnel** → choose **Cloudflared** → name it `airco` → Save.
-3. Copy the **tunnel token** (a long `eyJ...` string). You'll put it in `.env`
-   on the NAS (step 2.2).
+3. Copy the **tunnel token** (a long `eyJ...` string). You'll paste it into
+   the cloudflared container's command (step 2.4).
 
 ### 1.2 Expose the web UI as a public hostname
 
@@ -62,7 +96,8 @@ never touched by updates, never committed to git.
    - Subdomain: `airco` (or whatever you like), Domain: your domain
    - Type: **HTTP**
    - URL: `http://127.0.0.1:8090`
-     (this is resolved from the cloudflared container's perspective = the NAS host)
+     (resolved from the cloudflared container's perspective; the container
+     runs with host networking, so this is the NAS's own web UI)
 5. Save. Cloudflare creates the DNS record automatically.
 
 ### 1.3 Put Cloudflare Access in front of it
@@ -84,99 +119,160 @@ like everyone else; simplest and safest).
 
 ---
 
-## Part 2 — Synology (about 10 minutes)
+## Part 2 — Synology (about 10 minutes, all clicks)
 
 ### 2.1 Prepare the project folder
 
-1. In File Station create a folder, e.g. `/docker/airco`.
-2. Get the project into it — either:
-   - **git clone** (recommended, makes updates a `git pull` + rebuild):
-     clone your private repo into `/docker/airco`, then
-     `cp config.example.yaml config.yaml` and edit it (2.3), or
-   - **copy files** from the workstation project:
-     `Dockerfile`, `docker-compose.yml`, `.env.example`, `requirements.txt`,
-     the whole `airco/` folder (including `airco/static/`), the whole
-     `scripts/` folder, `config.yaml` **and** the whole `data/` folder (see 2.3).
+1. In **File Station** create a folder, e.g. `/docker/airco`.
+2. Put a **`config.yaml`** in it — this is the only file you need:
+   - *Migrating an existing install?* Copy the `config.yaml` and the whole
+     `data/` folder from your current project folder (File Station drag &
+     drop). History, HomeKit pairing and unit list carry over.
+   - *Fresh install?* Create a text file named `config.yaml` (File Station →
+     Create → Text File) and fill in at least `home.name`, `home.pin`,
+     `web.password` and `time_zone` — or leave it empty and set everything
+     up from the web UI afterwards (the app starts in onboarding mode).
+3. **No ownership fixes needed.** A one-shot `airco-init` service in the
+   project re-chowns `./data` *and* `config.yaml` for the app user (uid 1000)
+   automatically on every start.
 
-   Either way, let the container's app user (uid 1000) write your files:
-   `sudo chown 1000:1000 config.yaml` and `sudo chown -R 1000:1000 data`.
-   The one-shot `airco-init` service re-chowns `./data` automatically on
-   every start, so the `config.yaml` step is the one that matters.
+> ⚠️ Create `config.yaml` as a **file**, and do it *before* the first Build —
+> if the file is missing when Docker starts, it creates a *folder* of that
+> name instead (Docker behavior), which you'd then have to delete via File
+> Station.
 
-### 2.2 Configure the secret
+### 2.2 Create the Project
 
-3. In the project folder, copy `.env.example` to `.env` (save with **LF** line
-   endings) and set the remote profile + your tunnel token from step 1.1:
-   ```
-   COMPOSE_PROFILES=remote
-   CLOUDFLARE_TUNNEL_TOKEN=eyJ....
-   ```
-   (LAN-only deployments leave `COMPOSE_PROFILES=` empty — see the
-   *LAN-only variant* section below.)
+4. Container Manager → **Project** → **Create**.
+5. **Project name**: `airco`. **Path**: `/docker/airco` (the folder from 2.1).
+6. **Source**: choose the built-in editor (or "Create docker-compose.yml")
+   and paste exactly this:
 
-### 2.3 Migration notes (from the workstation)
-
-4. In the copied `config.yaml`, set your time zone:
    ```yaml
-   time_zone: "Europe/Amsterdam"
+   services:
+     airco-init:
+       image: busybox:latest
+       container_name: airco-init
+       user: root
+       command: ["sh", "-c", "chown -R 1000:1000 /data && chmod 755 /data && { chown 1000:1000 /config.yaml 2>/dev/null || true; }"]
+       volumes:
+         - ./data:/data
+         - ./config.yaml:/config.yaml
+
+     airco:
+       image: ghcr.io/sarguhn/mbaircohomekit:latest
+       pull_policy: always
+       container_name: airco
+       network_mode: host
+       restart: unless-stopped
+       depends_on:
+         airco-init:
+           condition: service_completed_successfully
+       environment:
+         - AIRCO_PASSWORD=${AIRCO_PASSWORD:-}
+       volumes:
+         - ./config.yaml:/app/config.yaml
+         - ./data:/app/data
    ```
-5. **HomeKit pairing:** start fresh on the NAS — in the iOS Home app remove the
-   old "Airco" bridge/accessories, then scan the new QR code shown in the NAS
-   web UI (Manage-free: it's on the Control tab). **Do NOT copy `data/homekit.state`**
-   — the old pairing belongs to the workstation bridge; the fresh QR uses the
-   random `home.pin` from the copied config. Everything else in `data/` (operator
-   identity, known-MAC registry) carries over fine.
-6. **Stop the workstation app** once the NAS stack is up and verified. Two
-   instances on the LAN would mean two HomeKit bridges with the same name/PIN
-   and two writers competing for the units' 60-second write lock.
 
-   **Web UI login:** the copied `config.yaml` carries the random `web.password`;
-   the NAS web UI asks for it at `/login` before showing anything (or set
-   `AIRCO_PASSWORD` in `.env`). Keep password and PIN secret; rotate both via
-   `config.yaml` + restart.
+   (This mirrors `docker-compose.yml` in the repo — keep the two in sync when
+   you change one. The repo copy is the reference.)
+7. Leave the Web Station portal option unchecked. **Done**.
 
-### 2.4 Run it
+   The first run downloads `busybox` + the airco image and builds the
+   containers. `airco-init` shows as *exited (0)* afterwards — that's correct,
+   it's a one-shot fixer.
 
-7. Container Manager → **Projects** → **Create** → choose **Compose** →
-   name it `airco` → path `/docker/airco` → it reads the
-   `docker-compose.yml` → **Finish/Build**.
-   (Or via SSH: `cd /docker/airco && sudo docker compose up -d --build`.)
-8. Watch the logs once: Container Manager → Project airco → `airco` → Log.
-   You should see the 3 units connect and `HomeKit bridge built`.
+### 2.3 Build and start
+
+8. Project → `airco` → **Action → Build** (`docker compose up --build` —
+   pulls the image), then **Action → Start**.
+9. Watch the logs once: Project → `airco` → container `airco` → **Log**.
+   You should see the units connect and `HomeKit bridge built`.
+
+### 2.4 Remote access: the cloudflared container (optional)
+
+10. Container Manager → **Container** → **Create**.
+11. **Image**: `cloudflare/cloudflared:latest` (it downloads from Docker Hub).
+12. Settings:
+    - **Container name**: `airco-cloudflared`
+    - **Auto restart**: enable
+    - **Network**: *Use the same network as Docker Host* (required — the
+      tunnel targets `127.0.0.1:8090` = the NAS itself)
+    - **Execution command**:
+      `tunnel --no-autoupdate run --token eyJ...`
+      (your token from step 1.1)
+13. Apply. The container's log should show `Registered tunnel connection`
+    within seconds. Remote access works immediately — no Cloudflare-side
+    changes needed when you reinstall (the tunnel and its token persist).
+
+### 2.5 Migrating from an older (command-line) install
+
+If the NAS currently runs the stack from a git checkout via SSH:
+
+1. Do 2.1 first (copy `config.yaml` + `data/` to `/docker/airco`).
+2. Container Manager → **Container** tab → for each of `airco`, `airco-init`
+   and `airco-cloudflared`: **Action → Stop**, then **Action → Delete**.
+   Deleting the cloudflared *container* does not affect the Cloudflare-side
+   tunnel — the same token works for the new one.
+3. Create the Project (2.2), Build + Start (2.3), create the cloudflared
+   container (2.4).
+4. **Home app**: the bridge reappears with its old identity (copied
+   `data/homekit.state`) — usually no re-pairing needed. If it shows as
+   "not responding" for a while, remove the accessory and re-pair with the
+   PIN from the Control tab.
+5. Never run old and new stack at the same time: two instances on the LAN
+   mean two HomeKit bridges and two writers competing for the units'
+   60-second write lock.
+
+**Fresh install from the workstation instead?** Start fresh on the NAS —
+remove the old "Airco" bridge/accessories in the iOS Home app, then scan the
+new QR code from the NAS web UI (Control tab). **Do NOT copy
+`data/homekit.state`** from the workstation — the old pairing belongs to the
+workstation bridge. Everything else in `data/` (operator identity, known-MAC
+registry) carries over fine. Stop the workstation app once the NAS stack is
+verified.
+
+**Web UI login:** `config.yaml` carries the random `web.password`; the web UI
+asks for it at `/login` before showing anything. Keep password and PIN
+secret; rotate both via the Manage/Control UI + File Station and a project
+Build/Start.
 
 ---
 
 ## Part 3 — Verification checklist
 
 - [ ] **LAN UI:** open `http://<synology-ip>:8090` — the app's login page asks
-      for `web.password`; after logging in the dashboard loads with 3 units
+      for `web.password`; after logging in the dashboard loads with your units
       online and temperatures shown.
 - [ ] **Remote UI:** on a phone **not** on Wi-Fi (mobile data), open
       `https://airco.<your-domain>` — first the Cloudflare Access PIN by email,
       then the app's own login page (`web.password`); after both, the dashboard
       loads and controls respond.
-- [ ] **Home app:** re-pair via the QR from the NAS UI (step 2.3.5).
+- [ ] **Home app:** bridge present (re-pair via the QR/PIN from the Control
+      tab if it vanished).
 - [ ] **HomeKit remote:** phone off Wi-Fi, control a unit from the Home app /
       Siri — this proves the Apple TV hub path works.
 - [ ] **HomeKit LAN:** with the phone back on Wi-Fi, everything still responds.
+- [ ] **Statistics:** open the Statistics tab — data from before the migration
+      is still there (the `data/` folder was copied, not recreated).
 
 ---
 
 ## LAN-only variant (no Cloudflare)
 
-For a site that only needs control inside the home. Same project folder,
-same build — just without the tunnel:
+For a site that only needs control inside the home:
 
-1. Follow Part 2, but in `.env` leave `COMPOSE_PROFILES=` **empty** (and
-   `CLOUDFLARE_TUNNEL_TOKEN=` unused). A plain start then runs only the
-   `airco` container — no Zero Trust account or domain needed.
-2. Generate **fresh random** `home.pin` and `web.password` in `config.yaml`
-   — never reuse another site's values (from a shell in the project folder):
+1. Follow Part 2 as written — the Project is identical. **Skip step 2.4**
+   (no cloudflared container). No Zero Trust account or domain needed.
+2. Generate **fresh random** `home.pin` and `web.password` for `config.yaml` —
+   never reuse another site's values. From any shell with Python:
    ```
-   sudo docker run --rm python:3.12-slim python -c "import secrets;print(''.join(secrets.choice('0123456789') for _ in range(8)))"
-   sudo docker run --rm python:3.12-slim python -c "import secrets,string;print(''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(18)))"
+   python -c "import secrets;print(''.join(secrets.choice('0123456789') for _ in range(8)))"
+   python -c "import secrets,string;print(''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(18)))"
    ```
-3. `mkdir data`, add the units via the Manage tab (Scan for modules), pair
+   (or the same via `docker run --rm python:3.12-slim python -c ...`)
+3. Create `data/`, add the units via the Manage tab (Scan for modules), pair
    the Home app with the fresh QR/PIN.
 4. Verification: only the **LAN UI** and **Home app** items from Part 3 apply.
    HomeKit stays LAN-only by design; remote Home control then works via
@@ -186,30 +282,40 @@ same build — just without the tunnel:
 
 ## Operations
 
-- **After any `.env` change:** RECREATE, don't just restart — env values are
-  baked in at container creation (`sudo docker compose up -d --force-recreate`,
-  or Container Manager → Project → Build). And keep `.env` on **LF** line
-  endings: a trailing `\r` becomes part of the password/token.
-
-- **Logs:** Container Manager → project → container → Log (or
-  `sudo docker logs -f airco`).
-- **Update after code changes:** Container Manager → Project → Build, or
-  `sudo docker compose up -d --build` in the project folder.
-- **Backup:** the folder contains everything — `config.yaml` (units) and
-  `data/` (operator identity, HomeKit pairing, known-module registry).
-  Include it in Hyper Backup if you like.
-- **Add/rename/remove units:** use the Manage tab in the web UI — changes are
-  written to `config.yaml` and applied live (no restart).
+- **Update after code changes:** push to `main` → wait for the GitHub Actions
+  build → Project → **Action → Build** → **Action → Start** (~1 min down).
+  Container Manager shows no "update available" badge for ghcr.io images —
+  that's normal; **Build** is the update button.
+- **Rollback:** Project → **YAML Configurations** → change the image tag to a
+  `sha-...` tag (visible on the failed/old Actions run, e.g.
+  `ghcr.io/sarguhn/mbaircohomekit:sha-abc1234...`) → save → **Build**.
+- **Logs:** Container Manager → project → container → Log (or Container tab →
+  container → Log). `airco-init` exiting with code 0 is normal.
+- **Backup:** the project folder contains everything — `config.yaml` (units,
+  pricing, PIN, password) and `data/` (operator identity, HomeKit pairing,
+  known-module registry, statistics history). Include it in Hyper Backup.
+- **Add/rename/remove units & prices:** use the web UI (Manage tab) — changes
+  are written to `config.yaml` and applied live (no restart).
+- **Config edits by hand:** File Station → edit `config.yaml` in the project
+  folder → Project → **Build** → **Start** to apply.
 
 ## Troubleshooting
 
+- **Build fails with `not found` / `manifest unknown` (ghcr.io)** — the
+  package isn't public yet (Part 0) or the image name in the YAML is typo'd.
+- **New version didn't appear after a push** — check the Actions tab first
+  (did the build finish?), then make sure you used **Action → Build** (not
+  just Start/Restart), which re-pulls the `latest` tag.
 - **Container crash-loops with `sqlite3.OperationalError: unable to open
-  database file`** — `./data` (or `config.yaml`) is not writable by the
-  container's app user (uid 1000), e.g. after copying files via File
-  Station. Fix: `sudo chown -R 1000:1000 data && sudo chown 1000:1000
-  config.yaml`, then restart the project. The one-shot `airco-init`
-  service normally prevents this for `data/`, and current builds degrade
-  gracefully (temp-file statistics) instead of crashing.
+  database file`** — `./data` is not writable by the app user. The one-shot
+  `airco-init` service fixes this automatically on every start; if it
+  persists, check File Station's folder permissions for `/docker/airco/data`
+  (the folder must exist and the share must allow the `docker` group / root
+  operations — airco-init runs as root, so this is rare). Current builds
+  also degrade gracefully (temp-file statistics) instead of crashing.
+- **`config.yaml` turned into a folder** — it was missing at first start and
+  Docker created a directory (2.1 note). Delete the folder in File Station,
+  create the text file, then Build → Start.
 - **A unit shows "reconnecting"** — normal for a few minutes after the module
   re-associates WiFi (it does this about hourly by design). It recovers on its
   own; the passive listener re-learns its address.
@@ -217,8 +323,29 @@ same build — just without the tunnel:
   every change and 1 request/second; the app queues and coalesces commands.
 - **Remote UI asks for a PIN every time** — shorten/lengthen the Access policy
   session duration (step 1.3.8).
-- **Tunnel not connecting** — check `cloudflared` container logs; the token in
-  `.env` must match the tunnel in Zero Trust.
+- **Tunnel not connecting** — check the `airco-cloudflared` container log; the
+  token in its execution command must match the tunnel in Zero Trust, and the
+  container must use host networking (step 2.4.12).
 - **Module not found after a network change** — re-run a scan in the Manage
   tab; known MACs are tracked in `data/known_macs.json` and new modules are
   learned passively (may take up to ~1 h for their next WiFi announcement).
+
+---
+
+## Appendix — command-line fallback (optional)
+
+The UI flow needs no CLI, but for completeness the classic way still works
+from a checkout of the repo:
+
+```bash
+git clone https://github.com/Sarguhn/MBAircoHomekit.git && cd MBAircoHomekit
+# config.yaml + .env (optional) as before
+sudo docker compose pull        # fetches ghcr.io/sarguhn/mbaircohomekit:latest
+sudo docker compose up -d
+# updates:  git pull && sudo docker compose pull && sudo docker compose up -d
+# build locally instead of pulling:
+sudo docker build -t ghcr.io/sarguhn/mbaircohomekit:latest . && sudo docker compose up -d
+```
+
+The Dockerfile, compose file and scripts remain in the repo for local
+development and this fallback path.

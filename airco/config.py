@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import uuid
 from pathlib import Path
 
 import yaml
+
+LOGGER = logging.getLogger(__name__)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
@@ -155,7 +158,18 @@ def load_config(path: Path | None = None) -> Config:
     path = Path(path) if path else ROOT_DIR / "config.yaml"
     raw: dict = {}
     if path.exists():
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError) as exc:
+            # Unreadable or corrupt (e.g. a directory got mounted at the
+            # config path by accident): start with defaults instead of
+            # crash-looping. Saving units from the UI may still fail until
+            # the file is fixed — the warning says which path.
+            LOGGER.warning("config %s unreadable (%s) — starting with defaults", path, exc)
+            raw = {}
+        if not isinstance(raw, dict):
+            LOGGER.warning("config %s is not a mapping — starting with defaults", path)
+            raw = {}
     home = raw.get("home") or {}
     web = raw.get("web") or {}
     homekit = raw.get("homekit") or {}

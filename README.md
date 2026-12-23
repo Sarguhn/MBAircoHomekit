@@ -59,23 +59,28 @@ Optional CLI helpers:
 
 ## Deployment (Docker / Synology)
 
-One codebase, two variants — the difference is a single `.env` line
-(see `DEPLOY.md`):
+The Docker image is **built on GitHub** (Actions, every push to `main`) and
+published to `ghcr.io/sarguhn/mbaircohomekit` (multi-arch). On the NAS
+everything runs through the **Container Manager UI — no command line** (full
+guide in `DEPLOY.md`):
 
-- **LAN-only:** plain `docker compose up -d` runs just the `airco` container.
-- **Remote:** `COMPOSE_PROFILES=remote` + `CLOUDFLARE_TUNNEL_TOKEN=...` in
-  `.env` also starts the `cloudflared` container (Cloudflare Tunnel,
-  outbound-only, Access-protected).
+- **Project** → Create → paste the compose file from `DEPLOY.md` → Build →
+  Start. The NAS pulls the prebuilt image; it never builds anything itself,
+  so the project folder only holds `config.yaml` + `data/`.
+- **Remote access (optional):** one extra `cloudflared` container created in
+  Container Manager → Container (Cloudflare Tunnel, outbound-only,
+  Access-protected). LAN-only installs simply skip it.
 
-Updates for every deployment: `git pull` + rebuild. `config.yaml` and `data/`
-are per-site volumes — never committed, never shared between homes (each site
-gets its own random PIN/password and its own operator identity).
+Updates: push from the workstation → Container Manager → Project → Action →
+**Build** → **Start** (~1 min downtime). `config.yaml` and `data/` are per-site
+volumes — never committed, never shared between homes (each site gets its own
+random PIN/password and its own operator identity).
 
 **Storage & permissions**: the container runs as uid 1000. A one-shot
-`airco-init` service re-chowns `./data` before the app starts; `config.yaml`
-needs a one-time `sudo chown 1000:1000 config.yaml`. If the data dir is still
-unwritable the app degrades gracefully (statistics fall back to a temp file,
-login sessions to memory) instead of crash-looping.
+`airco-init` service re-chowns `./data` *and* `config.yaml` before the app
+starts — no manual `chown`, no SSH. If the data dir is still unwritable the
+app degrades gracefully (statistics fall back to a temp file, login sessions
+to memory) instead of crash-looping.
 
 ## Configuration (`config.yaml`)
 
@@ -151,6 +156,8 @@ everywhere and resets that choice.
       unit counters with multi-split dedup (outdoor-unit groups), runs + kWh/run
 - [x] Electricity pricing (Manage tab) → cost charts, cost chips and
       "since tracking" running-cost on the control cards
+- [x] Container Manager UI-only deployment: prebuilt ghcr.io image via
+      GitHub Actions, pull-only project, cloudflared as its own container
 - [ ] Scheduling (weekly timers), MQTT export
 - [ ] Polish: expired-session browsers should redirect to /login instead of
       retrying the WebSocket forever; CSV export of statistics

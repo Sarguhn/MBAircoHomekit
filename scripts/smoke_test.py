@@ -277,6 +277,20 @@ async def main() -> None:
         check("manager dropped", "RenamedUnit" not in manager.units)
         check("homekit dropped", "RenamedUnit" not in homekit._accessories)
         check("config dropped", "RenamedUnit" not in SMOKE_CONFIG.read_text(encoding="utf-8"))
+
+        # load_config must survive corrupt/unreadable config files (e.g. a
+        # directory accidentally mounted at the config path) instead of
+        # crash-looping the whole app
+        bad_file = Path(__file__).parent / "smoke_bad_config.yaml"
+        bad_file.write_text(": : : not yaml [[[\n", encoding="utf-8")
+        try:
+            bc = load_config(bad_file)
+            check("corrupt config -> defaults, no crash", bc.home_name == "Airco" and bc.units == [])
+            bc = load_config(Path(__file__).parent)  # a directory, not a file
+            check("config path is a directory -> defaults", bc.home_name == "Airco")
+        finally:
+            bad_file.unlink(missing_ok=True)
+
         async with session.delete(f"{base}/api/units/Ghost") as r:
             check("DELETE unknown -> 404", r.status == 404)
 
