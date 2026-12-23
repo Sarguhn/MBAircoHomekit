@@ -454,6 +454,10 @@ async def main() -> None:
             check("manual daily bucket honoured", data.get("bucket_seconds") == 86400)
             kwh_day = sum(e["kwh"] for e in data.get("energy", []))
             check("daily bucket: hourly path energy ~3.5 kWh", abs(kwh_day - 3.5) < 0.01, str(kwh_day))
+        async with session.get(f"{base}/api/stats?range=30d") as r:
+            data = await r.json()
+            check("auto skips 3 h: 30 d range -> daily buckets",
+                  data.get("bucket_seconds") == 86400, str(data.get("bucket_seconds")))
         async with session.get(
             f"{base}/api/stats?range=custom&start={int(now - 40 * 86400)}&end={int(now)}&bucket=600"
         ) as r:

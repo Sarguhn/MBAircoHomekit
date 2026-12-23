@@ -639,16 +639,16 @@ class HistoryStore:
 
 
 def _bucket_seconds(hours: float) -> int:
-    """AUTO chart bucket for a range length: 10 min / 1 h / 3 h / 1 d.
+    """AUTO chart bucket for a range length: 10 min / 1 h / 1 day.
 
-    Targets a readable number of bars (roughly 40-360) whatever the range.
+    3 h stays available as a manual choice; auto skips it — 1 h already
+    reads well up to ~10 days, and beyond that 1 day is the natural step
+    (30 bars for a month, 365 for a year).
     """
     if hours <= 26:
         return 600
     if hours <= 24 * 10:
         return 3600
-    if hours <= 24 * 40:
-        return 3 * 3600
     return 24 * 3600
 
 
