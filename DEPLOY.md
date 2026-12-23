@@ -27,11 +27,13 @@ Synology  ┌─ cloudflared container (optional) ──► http://127.0.0.1:809
 
 ## One codebase, UI-only deployment
 
-The Docker image is **built on GitHub**, not on the NAS: every push to `main`
-runs `.github/workflows/image.yml`, which publishes
-`ghcr.io/sarguhn/mbaircohomekit:latest` (multi-arch: x86_64 + ARMv8, so any
-Synology model works). The NAS only ever **pulls** that image — the project
-folder holds just `config.yaml` and `data/`, no source code.
+The Docker image is **built on GitHub**, not on the NAS: `.github/workflows/ci.yml`
+runs the test suite on every push and publishes images per branch — pushes to
+`main` (stable releases) move `ghcr.io/sarguhn/mbaircohomekit:latest`
+(multi-arch: x86_64 + ARMv8, so any Synology model works); pushes to `dev`
+publish a separate `:dev` test tag instead. The NAS only ever **pulls**
+images — the project folder holds just `config.yaml` and `data/`, no source
+code.
 
 Two pieces, both managed in Container Manager:
 
@@ -42,16 +44,19 @@ Two pieces, both managed in Container Manager:
   container created in the Container wizard (Part 2.4). LAN-only installs
   simply skip it.
 
-**Update flow after any code change** (workstation → NAS):
+**Update flow after a release lands on `main`** (workstation → NAS):
 
-1. Push to `main` from the workstation (as always).
-2. Watch the build: your repo → **Actions** tab → "Build & publish image"
-   (~3–5 min the first time, faster afterwards).
+1. The `dev → main` release pull request is merged (see README →
+   *Development workflow*); CI publishes the new `latest`.
+2. Watch the build: your repo → **Actions** tab → "CI" (~3–5 min the first
+   time, faster afterwards).
 3. On the NAS: Container Manager → **Project** → `airco` → **Action → Build**
    (pulls the new image, recreates the containers), then **Action → Start**.
    The app is down for about a minute.
 
-That's the whole update. No `git pull`, no file copying, no SSH.
+That's the whole update. No `git pull`, no file copying, no SSH. To run
+in-development code on the NAS instead of waiting for a release, see
+*Testing & development builds* below.
 
 `config.yaml` and `data/` are per-site volumes — never touched by updates,
 never committed to git.
@@ -285,13 +290,13 @@ For a site that only needs control inside the home:
 
 ## Operations
 
-- **Update after code changes:** push to `main` → wait for the GitHub Actions
-  build → Project → **Action → Build** → **Action → Start** (~1 min down).
-  Container Manager shows no "update available" badge for ghcr.io images —
-  that's normal; **Build** is the update button.
+- **Update after a release:** the `dev → main` PR is merged → wait for the
+  GitHub Actions build → Project → **Action → Build** → **Action → Start**
+  (~1 min down). Container Manager shows no "update available" badge for
+  ghcr.io images — that's normal; **Build** is the update button.
 - **Rollback:** Project → **YAML Configurations** → change the image tag to a
-  `sha-...` tag (visible on the failed/old Actions run, e.g.
-  `ghcr.io/sarguhn/mbaircohomekit:sha-abc1234...`) → save → **Build**.
+  `sha-...` (or version like `v1.1.0`) tag from an earlier Actions run →
+  save → **Build**.
 - **Logs:** Container Manager → project → container → Log (or Container tab →
   container → Log). `airco-init` exiting with code 0 is normal.
 - **Backup:** the project folder contains everything — `config.yaml` (units,
@@ -301,6 +306,23 @@ For a site that only needs control inside the home:
   are written to `config.yaml` and applied live (no restart).
 - **Config edits by hand:** File Station → edit `config.yaml` in the project
   folder → Project → **Build** → **Start** to apply.
+
+## Testing & development builds (optional)
+
+`latest` only moves when a version is released to `main`. To try
+in-development code on the NAS, point the project's **YAML Configurations**
+at a development tag instead of `:latest`, then **Action → Build** →
+**Action → Start**:
+
+- `ghcr.io/sarguhn/mbaircohomekit:dev` — newest workbench build (moving tag)
+- `ghcr.io/sarguhn/mbaircohomekit:sha-dev-<full sha>` — one exact workbench
+  build, for rollback to a known dev state
+
+Caveat: on one NAS there is one instance (host networking), so a dev build
+shares `config.yaml` and `data/` — including your real history — with
+day-to-day use. Config saves are crash-safe, but treat dev testing as
+test-on-live-data. Switching back to stable: paste the normal YAML
+(`:latest`) → **Build** → **Start**.
 
 ## Troubleshooting
 

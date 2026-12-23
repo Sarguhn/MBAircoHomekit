@@ -144,6 +144,24 @@ everywhere and resets that choice.
 - Swing direction, energy data and error codes are not part of the HomeKit
   service model, so they stay in the web UI.
 
+## Development workflow
+
+- **`main` is stable.** It only changes via a pull request from `dev`
+  (branch protection: PR required + green "Smoke tests" check; direct pushes
+  are rejected). Merging `dev → main` *is* the release decision.
+- **`dev` is the workbench.** Push freely; CI runs the smoke suite and
+  publishes a `dev` image tag (plus `sha-dev-<full sha>` for exact
+  rollback) — never `latest`. See DEPLOY.md → *Testing & development
+  builds* for running those on a NAS.
+- **Releasing:** open the PR `dev → main`, merge when ready, then tag the
+  merge (`git tag v1.1.0 && git push --tags`). CI then publishes `latest`,
+  `sha-<full>` and the version tags (`v1.1.0`, `1.1.0`, `1.1`, `1`); users
+  can pin any of them. Afterwards `git merge main` into `dev` to resync.
+- **Confirm before pushing.** The usual loop is: change → local smoke suite
+  (`python scripts/smoke_test.py`) and/or local preview → *ask the
+  maintainer whether the change should be pushed* → push → CI. Automated
+  agents working in this repo must not push without that confirmation.
+
 ## Roadmap
 
 - [x] Phase A: local controller (discovery, verification, web UI, HomeKit)
