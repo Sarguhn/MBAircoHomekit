@@ -47,10 +47,11 @@ RAW_RETENTION_DAYS = 31      # raw 20 s samples
 HOURLY_RETENTION_DAYS = 800  # ~26 months, covers the 12-month view twice
 MAX_GAP = 150.0              # seconds; longer poll gaps = unknown state
 
-# Chart bucket sizes (seconds). The first four are also the manual granularity
-# choices the UI offers (plus WEEK); AUTO = _bucket_seconds() below.
-BUCKETS = (600, 3600, 10800, 86400, 604800)
+# Chart bucket sizes (seconds); these are also the manual granularity choices
+# the UI offers. AUTO = _bucket_seconds() below.
+BUCKETS = (600, 3600, 10800, 86400, 604800, 2592000)
 WEEK = 604800
+MONTH = 30 * 86400  # fixed 30-day step for monthly buckets (calendar months vary)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
@@ -639,17 +640,21 @@ class HistoryStore:
 
 
 def _bucket_seconds(hours: float) -> int:
-    """AUTO chart bucket for a range length: 10 min / 1 h / 1 day.
+    """AUTO chart bucket for a range length: 10 min / 1 h / 1 day / 1 month.
 
-    3 h stays available as a manual choice; auto skips it — 1 h already
-    reads well up to ~10 days, and beyond that 1 day is the natural step
-    (30 bars for a month, 365 for a year).
+    3 h stays available as a manual choice; auto skips it. The ladder keeps
+    bar counts readable: up to half a day gets 10 min (<= 72 bars), up to a
+    day gets 1 h (the 24 h preset -> 24 bars), up to ~2 months gets 1 day
+    (the 7 d preset -> 7 bars, 30 d -> 30), and longer ranges like the
+    12-month preset roll up to monthly buckets (~12 bars).
     """
-    if hours <= 26:
+    if hours <= 12:
         return 600
-    if hours <= 24 * 10:
+    if hours <= 26:
         return 3600
-    return 24 * 3600
+    if hours <= 24 * 62:
+        return 24 * 3600
+    return MONTH
 
 
 def _align_start(t0: float, bs: int) -> float:
@@ -660,7 +665,10 @@ def _align_start(t0: float, bs: int) -> float:
     epoch day 0 was a Thursday, so a plain floor would start "weeks" on a
     Thursday. For whole-hour buckets in whole-hour time zones this lands on
     local midnight; half-hour zones are off by their offset, exactly like the
-    daily buckets already are.
+    daily buckets already are. Monthly buckets are a fixed 30-day step on the
+    raw epoch grid, so their starts drift a day or two across the year (the
+    odd-length months) — inherent to fixed-step buckets; labels show the
+    month of the bucket start.
     """
     if bs == WEEK:
         monday = 4 * 86400  # epoch Monday 00:00 UTC (Jan 5 1970)
