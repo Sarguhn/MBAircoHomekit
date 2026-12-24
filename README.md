@@ -144,6 +144,28 @@ everywhere and resets that choice.
 - Swing direction, energy data and error codes are not part of the HomeKit
   service model, so they stay in the web UI.
 
+## Development workflow
+
+- **`main` is stable.** It only changes via a pull request from `dev`
+  (branch protection: PR required + green "Smoke tests" check; direct pushes
+  are rejected). Merging `dev → main` *is* the release decision.
+- **`dev` is the workbench.** Push freely; CI runs the smoke suite and
+  publishes a `dev` image tag (plus `sha-dev-<full sha>` for exact
+  rollback) — never `latest`. See DEPLOY.md → *Testing & development
+  builds* for running those on a NAS.
+- **Releasing:** open the PR `dev → main`, merge when ready, then tag the
+  merge (`git tag v1.0.0 && git push --tags` for the first release) and
+  create a GitHub Release from that tag. CI then publishes `latest`,
+  `sha-<full>` and the version tags (`v1.0.0`, `1.0.0`, `1.0`, `1`); users
+  can pin any of them. Afterwards `git merge main` into `dev` to resync.
+  (The version history starts at v1.0.0 — the few manual releases from
+  before automated publishing were removed: none of their tags had an
+  image behind them.)
+- **Confirm before pushing.** The usual loop is: change → local smoke suite
+  (`python scripts/smoke_test.py`) and/or local preview → *ask the
+  maintainer whether the change should be pushed* → push → CI. Automated
+  agents working in this repo must not push without that confirmation.
+
 ## Roadmap
 
 - [x] Phase A: local controller (discovery, verification, web UI, HomeKit)
@@ -157,7 +179,8 @@ everywhere and resets that choice.
 - [x] Electricity pricing (Manage tab) → cost charts, cost chips and
       "since tracking" running-cost on the control cards
 - [x] Statistics range picker: presets + custom date range (calendar picker)
-      and chart-resolution control (Auto / 10 min / 1 h / 3 h / 1 day / 1 week)
+      and chart-resolution control (Auto / 10 min / 1 h / 3 h / 1 day / 1 week /
+      1 month)
 - [x] Container Manager UI-only deployment: prebuilt ghcr.io image via
       GitHub Actions, pull-only project, cloudflared as its own container
 - [ ] Scheduling (weekly timers), MQTT export

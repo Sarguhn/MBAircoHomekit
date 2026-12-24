@@ -418,6 +418,7 @@
         <option value="10800">3 h</option>
         <option value="86400">1 day</option>
         <option value="604800">1 week</option>
+        <option value="2592000">1 month</option>
       </select>
       <button class="ghost" id="stats-refresh">Refresh</button>
     </div>
@@ -1314,9 +1315,11 @@ function bucketLabel(t, bs) {
   const p = (n) => String(n).padStart(2, "0");
   if (bs <= 600) return `${p(d.getHours())}:${p(d.getMinutes())}`;
   if (bs <= 10800) return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${p(d.getHours())}h`;
+  if (bs >= 2592000) return MONTH_ABBR[d.getMonth()]; // 1 month: bucket-start month
   return `${p(d.getDate())}.${p(d.getMonth() + 1)}`; // 1 day / 1 week: bucket-start date
 }
-const BUCKET_NAMES = { 600: "10 min", 3600: "1 h", 10800: "3 h", 86400: "1 day", 604800: "1 week" };
+const MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const BUCKET_NAMES = { 600: "10 min", 3600: "1 h", 10800: "3 h", 86400: "1 day", 604800: "1 week", 2592000: "1 month" };
 function bucketName(bs) { return BUCKET_NAMES[bs] || `${Math.round(bs / 60)} min`; }
 function isoDay(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -1433,7 +1436,10 @@ async function loadStats() {
   }
 }
 
-function chartOpts(stacked, yFmt) {
+function chartOpts(stacked, yFmt, bs) {
+  // Wide buckets (day/week/month) leave room between bars: big, bold,
+  // horizontal labels. Dense sub-hour buckets keep the compact vertical style.
+  const wide = (bs || 600) >= 86400;
   return {
     responsive: true, maintainAspectRatio: false, animation: false,
     interaction: { mode: "index", intersect: false },
@@ -1442,8 +1448,12 @@ function chartOpts(stacked, yFmt) {
       tooltip: { backgroundColor: "#1f2833", borderColor: "#2a3441", borderWidth: 1, titleColor: "#e9eef3", bodyColor: "#e9eef3" },
     },
     scales: {
-      // vertical labels: dense ranges skip less and stay readable
-      x: { stacked, ticks: { color: "#8b98a5", minRotation: 90, maxRotation: 90, autoSkip: true, font: { size: 10 } } },
+      x: {
+        stacked,
+        ticks: wide
+          ? { color: "#e9eef3", minRotation: 0, maxRotation: 0, autoSkip: true, font: { size: 14, weight: "bold" } }
+          : { color: "#8b98a5", minRotation: 90, maxRotation: 90, autoSkip: true, font: { size: 10 } },
+      },
       y: { stacked, beginAtZero: true, ticks: { color: "#8b98a5", callback: yFmt, font: { size: 10 } } },
     },
   };
@@ -1475,7 +1485,7 @@ function renderStats(data) {
       data: modeTotals[m].map((v) => +v.toFixed(3)),
       backgroundColor: MODE_COLORS[m], borderRadius: 2,
     }));
-  const aOpts = chartOpts(true, (v) => v + " h");
+  const aOpts = chartOpts(true, (v) => v + " h", bs);
   aOpts.plugins.tooltip.callbacks = { label: (c) => `${c.dataset.label}: ${c.parsed.y.toFixed(1)} h` };
   mkChart("chart-activity", { type: "bar", data: { labels, datasets: actDs }, options: aOpts });
 
@@ -1495,7 +1505,7 @@ function renderStats(data) {
     return +run.toFixed(2);
   });
   ds.push({ type: "line", label: "Cumulative", data: cum, borderColor: "#e9eef3", borderWidth: 1.5, pointRadius: 0, tension: 0.25, yAxisID: "y1" });
-  const eOpts = chartOpts(true, (v) => Number(v).toFixed(1));
+  const eOpts = chartOpts(true, (v) => Number(v).toFixed(1), bs);
   eOpts.scales.y1 = {
     position: "right", beginAtZero: true, grid: { drawOnChartArea: false },
     ticks: { color: "#8b98a5", callback: (v) => v.toFixed(0), font: { size: 10 } },
@@ -1526,7 +1536,7 @@ function renderStats(data) {
       return +runC.toFixed(2);
     });
     cds.push({ type: "line", label: "Cumulative", data: cumC, borderColor: "#e9eef3", borderWidth: 1.5, pointRadius: 0, tension: 0.25, yAxisID: "y1" });
-    const cOpts = chartOpts(true, (v) => cur + Number(v).toFixed(0));
+    const cOpts = chartOpts(true, (v) => cur + Number(v).toFixed(0), bs);
     cOpts.scales.y1 = {
       position: "right", beginAtZero: true, grid: { drawOnChartArea: false },
       ticks: { color: "#8b98a5", callback: (v) => cur + Number(v).toFixed(0), font: { size: 10 } },

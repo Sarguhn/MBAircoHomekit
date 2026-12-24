@@ -391,7 +391,9 @@ async def main() -> None:
                 store.record("TestB", synth_snap(ts, b_el[i]))
         # parallel rises count once per group -> 7 x 0.25 kWh per set,
         # two sets -> 3.5 kWh (a naive per-unit sum would give 6.5)
-        s24 = store.stats(None, now - 24 * 3600, now, group_of, 20.0)
+        # bucket pinned: this checks the RAW-sample path (auto would pick
+        # 1 h for a 24 h span and read the hourly table, empty at this point)
+        s24 = store.stats(None, now - 24 * 3600, now, group_of, 20.0, bucket=600)
         kwh24 = sum(s24["totals"]["kwh"].values())
         check("raw stats: dedup energy ~3.5 kWh", abs(kwh24 - 3.5) < 0.01, str(kwh24))
         check("raw stats: on-time per unit", all(
@@ -405,7 +407,7 @@ async def main() -> None:
         store._set_meta("last_rollup", str(int(base_old / 3600) - 1))
         n_hours = store.rollup(group_of, 20.0)
         check("rollup processed hours", n_hours >= 3, str(n_hours))
-        s72 = store.stats(None, now - 72 * 3600, now, group_of, 20.0)
+        s72 = store.stats(None, now - 72 * 3600, now, group_of, 20.0, bucket=3600)
         kwh72 = sum(s72["totals"]["kwh"].values())
         check("hourly stats: dedup energy ~3.5 kWh", abs(kwh72 - 3.5) < 0.01, str(kwh72))
 
@@ -413,10 +415,12 @@ async def main() -> None:
         async with session.get(f"{base}/api/stats?range=24h") as r:
             data = await r.json()
             check("GET /api/stats 24h -> 200", r.status == 200, str(r.status))
+            check("24 h preset auto bucket = 1 h", data.get("bucket_seconds") == 3600,
+                  str(data.get("bucket_seconds")))
             check("stats groups include Outside 1",
                   data.get("groups", {}).get("Outside 1") == ["TestA", "TestB"], str(data.get("groups")))
             kwh_api = sum(e["kwh"] for e in data.get("energy", []))
-            check("API energy ~3.5 kWh (raw path)", abs(kwh_api - 3.5) < 0.01, str(kwh_api))
+            check("API energy ~3.5 kWh (24 h preset, hourly path)", abs(kwh_api - 3.5) < 0.01, str(kwh_api))
             mode_kwh = sum(v for e in data.get("energy", []) for v in (e.get("modes") or {}).values())
             check("API energy carries mode split", abs(mode_kwh - 3.5) < 0.01, str(mode_kwh))
         async with session.get(f"{base}/api/stats?range=7d&units=TestA") as r:
@@ -429,8 +433,10 @@ async def main() -> None:
             check("stats unknown unit -> 404", r.status == 404)
         async with session.get(f"{base}/api/stats?range=7d") as r:
             data = await r.json()
+            check("7 d preset auto bucket = 1 day", data.get("bucket_seconds") == 86400,
+                  str(data.get("bucket_seconds")))
             kwh_api7 = sum(e["kwh"] for e in data.get("energy", []))
-            check("API energy ~3.5 kWh (hourly path)", abs(kwh_api7 - 3.5) < 0.01, str(kwh_api7))
+            check("API energy ~3.5 kWh (7 d preset, hourly path)", abs(kwh_api7 - 3.5) < 0.01, str(kwh_api7))
             mode_kwh7 = sum(v for e in data.get("energy", []) for v in (e.get("modes") or {}).values())
             check("API energy modes (hourly path)", abs(mode_kwh7 - 3.5) < 0.01, str(mode_kwh7))
 
