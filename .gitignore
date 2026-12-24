@@ -12,3 +12,6 @@ __pycache__/
 # Editor / OS
 .vscode/
 .DS_Store
+
+# Local-only demo tooling (isolated preview on port 8091)
+scripts/demo_preview.py
