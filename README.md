@@ -17,13 +17,18 @@ working in parallel (the module allows 4 operator clients; we use one).
 # 1. one-time setup
 py -3.12 -m venv .venv        # or any Python >= 3.11
 .venv\Scripts\pip install -r requirements.txt
-Copy-Item config.example.yaml config.yaml   # then edit it (name, pin, password, time zone)
+Copy-Item config.example.yaml config.yaml   # then edit it (name, pin, time zone)
 
 # 2. run it
 .venv\Scripts\python -m airco.main
 ```
 
-Open `http://localhost:8090` for the dashboard. **No devices configured yet?**
+Open `http://localhost:8090` — the **login page always comes first** (there is
+no open mode). The password is `web.password` from `config.yaml` (or the
+`AIRCO_PASSWORD` env var); leave it empty and the first start generates a
+**one-time password**, printed once in the console log — log in with it and
+set your own under **Manage → Login & security** (changing it signs out every
+device). **No devices configured yet?**
 Open the **Manage** tab → *Scan for modules* → each found module is probed
 read-only (MAC, firmware, current state) so you can identify it → give it a
 name → *Add*. Adding by IP manually works too. Everything is saved to

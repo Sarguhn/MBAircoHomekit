@@ -309,6 +309,19 @@
   .price-row input[type=date]:focus { outline: none; border-color: var(--accent); }
   .price-current { font-size: 11px; color: var(--ok); padding-bottom: 9px; }
 
+  /* one-time-password nudge (header chip + first-login modal) */
+  .onetime-chip {
+    color: #f5a623; background: rgba(245,166,35,.12); border: 1px solid rgba(245,166,35,.45);
+    border-radius: 8px; padding: 5px 10px; font-size: 12px; text-decoration: none;
+    margin-left: 6px; white-space: nowrap; cursor: pointer;
+  }
+  .onetime-chip[hidden] { display: none; }
+  #onetime-pw {
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 17px;
+    letter-spacing: .06em; background: var(--card2); border: 1px solid var(--line);
+    border-radius: 9px; padding: 10px 12px; margin: 10px 0; user-select: all;
+  }
+
   /* --------------------------------------------------------------- modal */
   .modal-backdrop {
     position: fixed; inset: 0; background: rgba(5,8,12,.66); z-index: 50;
@@ -346,6 +359,7 @@
     <button id="tab-manage" role="tab" aria-selected="false">Manage</button>
   </div>
   <span class="conn"><span class="dot" id="conn-dot"></span><span id="conn-text">connecting…</span></span>
+  <a href="#" id="onetime-chip" class="onetime-chip" hidden title="Open Manage → Login &amp; security">One-time password in use — change it</a>
   <a href="/logout" title="Log out" style="color:var(--muted);font-size:12px;text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:5px 10px;margin-left:6px;">Log out</a>
 </header>
 <main>
@@ -399,6 +413,18 @@
       </div>
       <div id="scan-results"></div>
     </section>
+
+    <section class="manage-section">
+      <h2>Login &amp; security</h2>
+      <div class="hint" style="margin-bottom:12px" id="pw-source-hint"></div>
+      <div class="row">
+        <div class="field"><span>New password</span><input type="password" id="pw-new" autocomplete="new-password"></div>
+        <div class="field"><span>Repeat</span><input type="password" id="pw-confirm" autocomplete="new-password"></div>
+        <button class="primary" id="pw-save">Change password</button>
+      </div>
+      <div class="hint" style="margin-top:8px">At least 8 characters. Changing it signs out every device — including this one — so log in again with the new password.</div>
+      <div id="pw-msg" class="hint" style="margin-top:8px;color:var(--err)"></div>
+    </section>
   </div>
 
   <div id="view-stats" style="display:none">
@@ -451,6 +477,18 @@
     <div class="row">
       <button class="ghost" id="pricing-modal-cancel">Cancel</button>
       <button class="primary" id="pricing-modal-ok">Save</button>
+    </div>
+  </div>
+</div>
+<div class="modal-backdrop" id="onetime-modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="onetime-title">
+    <h3 id="onetime-title">One-time setup password</h3>
+    <p>This install has no password of its own yet — you are logged in with the generated one-time password:</p>
+    <div id="onetime-pw">…</div>
+    <p class="hint">It was also printed once in the container log. Set your own under Manage → Login &amp; security; until then every visit uses this generated password.</p>
+    <div class="row">
+      <button class="ghost" id="onetime-later">Later</button>
+      <button class="primary" id="onetime-go">Set my password</button>
     </div>
   </div>
 </div>
@@ -1675,6 +1713,63 @@ document.getElementById("stats-to").onchange = customDatesChanged;
 document.getElementById("stats-bucket").onchange = (ev) => { statsBucket = ev.target.value; loadStats(); };
 document.getElementById("stats-unit").onchange = (ev) => { statsUnit = ev.target.value; loadStats(); };
 document.getElementById("stats-refresh").onclick = () => loadStats();
+
+// ------------------------------------------------------- login & security
+let authSource = "";
+const ONETIME_DISMISS_KEY = "airco_onetime_dismissed";
+function updatePwSourceHint() {
+  const disabled = authSource === "env";
+  for (const id of ["pw-new", "pw-confirm", "pw-save"]) {
+    document.getElementById(id).disabled = disabled;
+  }
+  document.getElementById("pw-source-hint").textContent =
+    authSource === "env"
+      ? "The password comes from the AIRCO_PASSWORD environment variable — change it in the container's environment, not here."
+      : authSource === "onetime"
+        ? "No password of your own yet: you are logged in with the generated one-time password (printed once in the container log). Set your own below."
+        : "The web UI password is stored in config.yaml — this form updates it.";
+}
+function gotoSecurity() {
+  showTab("manage");
+  document.getElementById("pw-new").focus();
+}
+function maybeOpenOnetimeModal() {
+  if (localStorage.getItem(ONETIME_DISMISS_KEY)) return;
+  api("/api/auth/onetime", "GET").then((d) => {
+    document.getElementById("onetime-pw").textContent = d.password;
+    document.getElementById("onetime-modal").hidden = false;
+  }).catch(() => {});
+}
+document.getElementById("onetime-chip").onclick = (ev) => { ev.preventDefault(); gotoSecurity(); };
+document.getElementById("onetime-later").onclick = () => {
+  localStorage.setItem(ONETIME_DISMISS_KEY, "1");
+  document.getElementById("onetime-modal").hidden = true;
+};
+document.getElementById("onetime-go").onclick = () => {
+  localStorage.setItem(ONETIME_DISMISS_KEY, "1");
+  document.getElementById("onetime-modal").hidden = true;
+  gotoSecurity();
+};
+document.getElementById("pw-save").onclick = async () => {
+  const msg = document.getElementById("pw-msg");
+  msg.textContent = "";
+  try {
+    await api("/api/password", "POST", {
+      password: document.getElementById("pw-new").value,
+      confirm: document.getElementById("pw-confirm").value,
+    });
+    // the session token is password-derived: this device is signed out too
+    window.location = "/login?changed=1";
+  } catch (err) {
+    msg.textContent = err.message || String(err);
+  }
+};
+fetch("/api/state").then((r) => r.json()).then((d) => {
+  authSource = (d.auth || {}).source || "";
+  document.getElementById("onetime-chip").hidden = authSource !== "onetime";
+  if (authSource === "onetime") maybeOpenOnetimeModal();
+  updatePwSourceHint();
+}).catch(() => {});
 
 // ----------------------------------------------------------------- homekit
 fetch("/api/homekit").then(r => r.json()).then(hk => {

@@ -134,9 +134,11 @@ like everyone else; simplest and safest).
      `data/` folder from your current project folder (File Station drag &
      drop). History, HomeKit pairing and unit list carry over.
    - *Fresh install?* Create a text file named `config.yaml` (File Station →
-     Create → Text File) and fill in at least `home.name`, `home.pin`,
-     `web.password` and `time_zone` — or leave it empty and set everything
-     up from the web UI afterwards (the app starts in onboarding mode).
+     Create → Text File) and fill in at least `home.name`, `home.pin` and
+     `time_zone`. `web.password` may stay empty: on first start the app then
+     generates a **one-time login password** and prints it once in the
+     container log (Part 3 explains where to look). Everything else can be
+     set up from the web UI afterwards (onboarding mode).
 3. **No ownership fixes needed.** A one-shot `airco-init` service in the
    project re-chowns the project folder, `./data` *and* `config.yaml` for
    the app user (uid 1000) automatically on every start. Saving config from
@@ -241,21 +243,27 @@ workstation bridge. Everything else in `data/` (operator identity, known-MAC
 registry) carries over fine. Stop the workstation app once the NAS stack is
 verified.
 
-**Web UI login:** `config.yaml` carries the random `web.password`; the web UI
-asks for it at `/login` before showing anything. Keep password and PIN
-secret; rotate both via the Manage/Control UI + File Station and a project
-Build/Start.
+**Web UI login:** the login page always comes first — there is no open mode.
+The password is `web.password` from `config.yaml`, or `AIRCO_PASSWORD` from
+the container environment — or, on a fresh install where neither is set, a
+**one-time generated password** printed exactly once in the container log
+(Part 3). Keep password and PIN secret; rotate the web password in the UI
+(Manage → Login & security — changing it signs out every device) and the
+PIN via the Control tab; `config.yaml` edits apply on a project Build/Start.
 
 ---
 
 ## Part 3 — Verification checklist
 
-- [ ] **LAN UI:** open `http://<synology-ip>:8090` — the app's login page asks
-      for `web.password`; after logging in the dashboard loads with your units
-      online and temperatures shown.
+- [ ] **LAN UI:** open `http://<synology-ip>:8090` — the login page comes up.
+      If `config.yaml` has no `web.password`, the one-time password is in the
+      container log (Container Manager → project → `airco` → Log; look for the
+      generation line — it is printed only once). Log in with it, then set
+      your own under **Manage → Login & security**. Afterwards the dashboard
+      loads with your units online and temperatures shown.
 - [ ] **Remote UI:** on a phone **not** on Wi-Fi (mobile data), open
       `https://airco.<your-domain>` — first the Cloudflare Access PIN by email,
-      then the app's own login page (`web.password`); after both, the dashboard
+      then the app's own login page (same password); after both, the dashboard
       loads and controls respond.
 - [ ] **Home app:** bridge present (re-pair via the QR/PIN from the Control
       tab if it vanished).
@@ -326,6 +334,13 @@ test-on-live-data. Switching back to stable: paste the normal YAML
 
 ## Troubleshooting
 
+- **"I never wrote down the one-time password"** (fresh install, no
+  `web.password` anywhere): the generated password is printed only once, at
+  first start. Two File-Station-only ways back in: delete or rename
+  `data/web_password` and restart the project (a new one-time password is
+  generated and logged), or put `web.password: "…"` in `config.yaml` and
+  restart. Either way, set a proper one under Manage → Login & security once
+  you are in.
 - **Build fails with `not found` / `manifest unknown` (ghcr.io)** — the
   package isn't public yet (Part 0) or the image name in the YAML is typo'd.
 - **New version didn't appear after a push** — check the Actions tab first

@@ -28,7 +28,7 @@ import uvicorn  # noqa: E402
 from pywfrac import Aircon, WfRacConnectionError  # noqa: E402
 
 from airco import discovery as discovery_mod  # noqa: E402
-from airco.config import Config, UnitConfig, load_config  # noqa: E402
+from airco.config import DATA_DIR, Config, UnitConfig, load_config  # noqa: E402
 from airco.discovery import KnownModules  # noqa: E402
 from airco.history import HistoryStore  # noqa: E402
 from airco.homekit import HomeKitBridge  # noqa: E402
@@ -105,6 +105,9 @@ async def main() -> None:
         persist_file=str(Path(__file__).parent / "smoke_homekit.state"),
         advertise=False,  # keep the test off the LAN mDNS
     )
+    # clean auth state so the one-time password is freshly generated each run
+    (DATA_DIR / "web_password").unlink(missing_ok=True)
+    (DATA_DIR / "session_secret").unlink(missing_ok=True)
     app = create_app(manager, homekit, prober=fake_probe, known=known)
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=WEB_PORT, log_level="warning", lifespan="off")
@@ -181,7 +184,22 @@ async def main() -> None:
     await asyncio.sleep(1.0)  # let uvicorn bind
 
     base = f"http://127.0.0.1:{WEB_PORT}"
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as session:
+        print("\nAuth (no open mode — one-time generated password):")
+        async with session.get(f"{base}/api/state") as r:
+            check("unauthenticated /api/state -> 401", r.status == 401, str(r.status))
+        gen_pw = (DATA_DIR / "web_password").read_text(encoding="utf-8").strip()
+        check("one-time password generated on first start",
+              len(gen_pw) == 20 and gen_pw.isalnum(), gen_pw[:3] + "…")
+        async with session.post(f"{base}/login", data={"password": "definitely-wrong"},
+                                allow_redirects=False) as r:
+            check("wrong password -> /login?error=1",
+                  r.status == 303 and "error=1" in r.headers.get("Location", ""))
+        async with session.post(f"{base}/login", data={"password": gen_pw},
+                                allow_redirects=False) as r:
+            check("login with one-time password -> cookie set",
+                  r.status == 303 and "airco_session" in r.headers.get("Set-Cookie", ""))
+
         print("\nWeb API:")
         async with session.get(f"{base}/api/state") as r:
             state = await r.json()
@@ -559,6 +577,29 @@ async def main() -> None:
             cd = await r.json()
             check("costs unpriced when no prices set", cd.get("priced") is False and cd.get("groups") == {})
 
+        print("\nAuth: password change + session invalidation:")
+        async with session.post(f"{base}/api/password", json={"password": "short", "confirm": "short"}) as r:
+            check("password too short -> 400", r.status == 400)
+        async with session.post(f"{base}/api/password",
+                                json={"password": "newpass123", "confirm": "other123"}) as r:
+            check("password mismatch -> 400", r.status == 400)
+        async with session.post(f"{base}/api/password",
+                                json={"password": "newpass123", "confirm": "newpass123"}) as r:
+            check("password change -> 200", r.status == 200, str(r.status))
+        check("new password written to config.yaml",
+              'password: "newpass123"' in SMOKE_CONFIG.read_text(encoding="utf-8"))
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as anon:
+            async with anon.get(f"{base}/api/state") as r:
+                check("old sessions invalidated -> 401", r.status == 401, str(r.status))
+            async with anon.post(f"{base}/login", data={"password": "newpass123"},
+                                 allow_redirects=False) as r:
+                check("login with new password -> 303", r.status == 303)
+            async with anon.get(f"{base}/api/state") as r:
+                d = await r.json()
+                check("auth source now config", d.get("auth", {}).get("source") == "config")
+            async with anon.get(f"{base}/api/auth/onetime") as r:
+                check("one-time endpoint 404 once own password set", r.status == 404)
+
         print("\nConfig save durability (in-place write + backup):")
         # Saving must NOT use temp-file+rename: config.yaml is a single-file
         # bind mount on the NAS (rename over it = EBUSY) and its folder may be
@@ -614,8 +655,10 @@ async def main() -> None:
     await serve_task
     await homekit.stop()
     await manager.stop()
-    # clean up smoke state files
+    # clean up smoke state files (auth artifacts live in the shared data dir)
     (Path(__file__).parent / "smoke_homekit.state").unlink(missing_ok=True)
+    (DATA_DIR / "web_password").unlink(missing_ok=True)
+    (DATA_DIR / "session_secret").unlink(missing_ok=True)
     SMOKE_CONFIG.unlink(missing_ok=True)
     SMOKE_KNOWN.unlink(missing_ok=True)
     for suffix in ("", "-wal", "-shm"):

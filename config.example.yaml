@@ -28,7 +28,10 @@ time_zone: "Europe/Amsterdam"  # <- set to your IANA time zone
 web:
   host: "0.0.0.0"
   port: 8090
-  password: ""  # <- web UI login; empty = no login. Env override: AIRCO_PASSWORD
+  password: ""  # <- web UI login. Empty = a one-time generated password is
+                #    created at first start (printed once in the log); set your
+                #    own in the UI under Manage → Login & security.
+                #    Env override: AIRCO_PASSWORD
 
 homekit:
   port: 51827
