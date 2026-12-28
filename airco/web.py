@@ -107,6 +107,16 @@ class PricingBody(BaseModel):
 STATS_RANGES = {"24h": 24.0, "7d": 24 * 7.0, "30d": 24 * 30.0, "12mo": 24 * 365.0}
 
 
+class PasswordBody(BaseModel):
+    """Body of POST /api/password. Module-level on purpose: the file uses
+    postponed annotations, so FastAPI can only resolve body models that are
+    real module globals (a class nested in create_app() ends up as a query
+    parameter)."""
+
+    password: str = ""
+    confirm: str = ""
+
+
 def create_app(
     manager: AircoManager,
     homekit: HomeKitBridge,
@@ -155,6 +165,34 @@ def create_app(
         resp.delete_cookie(COOKIE_NAME)
         return resp
 
+    @app.post("/api/password")
+    def change_password(body: PasswordBody) -> dict:
+        """Set the web UI password from the UI (Manage → Login & security).
+
+        Written through the hardened in-place save_config; the session token
+        is password-derived, so every device (this one included) is signed
+        out and must log in again with the new password.
+        """
+        if auth.source == "env":
+            raise HTTPException(
+                status_code=409,
+                detail="the password comes from AIRCO_PASSWORD — change it in the container environment",
+            )
+        if len(body.password) < 8:
+            raise HTTPException(status_code=400, detail="password must be at least 8 characters")
+        if body.password != body.confirm:
+            raise HTTPException(status_code=400, detail="passwords do not match")
+        old = manager.config.web_password
+        manager.config.web_password = body.password
+        try:
+            _save_config_or_409(manager.config)
+        except Exception:
+            manager.config.web_password = old  # keep memory = disk
+            raise
+        auth.set_password(body.password)
+        LOGGER.info("web UI password changed from the UI — all sessions invalidated")
+        return {"ok": True}
+
     @app.get("/")
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
@@ -166,7 +204,20 @@ def create_app(
 
     @app.get("/api/state")
     def state() -> dict:
-        return manager.state()
+        data = manager.state()
+        # which password source is active — the UI shows the "change your
+        # one-time password" nudge only while it is the generated one
+        data["auth"] = {"source": auth.source}
+        return data
+
+    @app.get("/api/auth/onetime")
+    def auth_onetime() -> dict:
+        """The generated one-time password — authenticated callers only, and
+        only while it is the active source (the first-login modal shows it in
+        case the container-log line was missed)."""
+        if auth.source != "onetime":
+            raise HTTPException(status_code=404, detail="not using a generated password")
+        return {"password": auth.password}
 
     @app.get("/api/stats")
     def stats(

@@ -117,7 +117,8 @@ class Config:
     web_host: str = "0.0.0.0"
     web_port: int = 8090
     homekit_port: int = 51827
-    web_password: str = ""  # web UI login; empty = no login. Env override: AIRCO_PASSWORD
+    web_password: str = ""  # web UI login; empty = a one-time generated password
+    # is created at first start (logged once). Env override: AIRCO_PASSWORD
     units: list[UnitConfig] = dataclasses.field(default_factory=list)
     pricing: Pricing = dataclasses.field(default_factory=Pricing)
     path: Path = ROOT_DIR / "config.yaml"

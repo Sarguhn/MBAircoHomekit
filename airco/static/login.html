@@ -22,19 +22,22 @@
          background: var(--accent); color: #08111c; font-size: 15px; font-weight: 600; cursor: pointer; }
   button:hover { filter: brightness(1.08); }
   .err { color: var(--err); font-size: 13px; margin-top: 12px; display: none; }
+  .ok { color: #3ecf8e; font-size: 13px; margin: 0 0 14px; display: none; }
 </style>
 </head>
 <body>
   <form class="box" method="post" action="/login">
     <h1>Airco</h1>
     <p class="sub">Enter the web UI password to continue.</p>
+    <div class="ok" id="changed">Password changed — log in with your new one.</div>
     <input type="password" name="password" autofocus autocomplete="current-password" required>
     <button type="submit">Unlock</button>
     <div class="err" id="err">Wrong password — try again.</div>
   </form>
   <script>
-    if (new URLSearchParams(location.search).get("error"))
-      document.getElementById("err").style.display = "block";
+    const q = new URLSearchParams(location.search);
+    if (q.get("error")) document.getElementById("err").style.display = "block";
+    if (q.get("changed")) document.getElementById("changed").style.display = "block";
   </script>
 </body>
 </html>

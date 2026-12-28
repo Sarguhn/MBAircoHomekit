@@ -17,13 +17,18 @@ working in parallel (the module allows 4 operator clients; we use one).
 # 1. one-time setup
 py -3.12 -m venv .venv        # or any Python >= 3.11
 .venv\Scripts\pip install -r requirements.txt
-Copy-Item config.example.yaml config.yaml   # then edit it (name, pin, password, time zone)
+Copy-Item config.example.yaml config.yaml   # then edit it (name, pin, time zone)
 
 # 2. run it
 .venv\Scripts\python -m airco.main
 ```
 
-Open `http://localhost:8090` for the dashboard. **No devices configured yet?**
+Open `http://localhost:8090` — the **login page always comes first** (there is
+no open mode). The password is `web.password` from `config.yaml` (or the
+`AIRCO_PASSWORD` env var); leave it empty and the first start generates a
+**one-time password**, printed once in the console log — log in with it and
+set your own under **Manage → Login & security** (changing it signs out every
+device). **No devices configured yet?**
 Open the **Manage** tab → *Scan for modules* → each found module is probed
 read-only (MAC, firmware, current state) so you can identify it → give it a
 name → *Add*. Adding by IP manually works too. Everything is saved to
@@ -153,14 +158,13 @@ everywhere and resets that choice.
   publishes a `dev` image tag (plus `sha-dev-<full sha>` for exact
   rollback) — never `latest`. See DEPLOY.md → *Testing & development
   builds* for running those on a NAS.
-- **Releasing:** open the PR `dev → main`, merge when ready, then tag the
-  merge (`git tag v1.0.0 && git push --tags` for the first release) and
-  create a GitHub Release from that tag. CI then publishes `latest`,
-  `sha-<full>` and the version tags (`v1.0.0`, `1.0.0`, `1.0`, `1`); users
-  can pin any of them. Afterwards `git merge main` into `dev` to resync.
-  (The version history starts at v1.0.0 — the few manual releases from
-  before automated publishing were removed: none of their tags had an
-  image behind them.)
+- **Releasing:** bump `__version__` in `airco/__init__.py` on `dev` (e.g. to
+  `1.0.2`), open the PR `dev → main`, merge when ready, then tag the merge
+  with the matching number (`git tag v1.0.2 && git push --tags`) and create
+  a GitHub Release from that tag. CI then publishes `latest`, `sha-<full>`
+  and the version tags (`v1.0.2`, `1.0.2`, `1.0`, `1`); users can pin any
+  of them. Afterwards `git merge main` into `dev` to resync. The version
+  history starts at `v1.0.1` (PR #1) — the first release under this scheme.
 - **Confirm before pushing.** The usual loop is: change → local smoke suite
   (`python scripts/smoke_test.py`) and/or local preview → *ask the
   maintainer whether the change should be pushed* → push → CI. Automated
